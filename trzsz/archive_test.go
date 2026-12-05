@@ -26,6 +26,7 @@ package trzsz
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -40,35 +41,49 @@ func assertFileEqual(t *testing.T, path1, path2 string) {
 	t.Helper()
 	file1, err := os.ReadFile(path1)
 	require.Nil(t, err)
+
 	file2, err := os.ReadFile(path2)
 	require.Nil(t, err)
+
 	assert.Equal(t, file1, file2)
 }
 
 func assertDirEqual(t *testing.T, path1, path2 string) {
 	t.Helper()
+
 	info1, err := os.Stat(path1)
 	require.Nil(t, err)
 	assert.True(t, info1.IsDir())
+
 	info2, err := os.Stat(path2)
 	require.Nil(t, err)
 	assert.True(t, info2.IsDir())
+
 	dir1, err := os.Open(path1)
 	require.Nil(t, err)
+	files1, err := dir1.Readdir(-1)
+	closeErr := dir1.Close()
+	require.Nil(t, err)
+	require.Nil(t, closeErr)
+
 	dir2, err := os.Open(path2)
 	require.Nil(t, err)
-	files1, err := dir1.Readdir(-1)
-	require.Nil(t, err)
 	files2, err := dir2.Readdir(-1)
+	closeErr = dir2.Close()
 	require.Nil(t, err)
+	require.Nil(t, closeErr)
+
 	require.Equal(t, len(files1), len(files2))
+
 	for _, file1 := range files1 {
 		p1 := filepath.Join(path1, file1.Name())
 		info1, err := os.Stat(p1)
 		require.Nil(t, err)
+
 		p2 := filepath.Join(path2, file1.Name())
 		info2, err := os.Stat(p2)
 		require.Nil(t, err)
+
 		assert.Equal(t, info1.IsDir(), info2.IsDir())
 		if info1.IsDir() {
 			assertDirEqual(t, p1, p2)
@@ -119,6 +134,9 @@ func TestArchiveReadAndWrite(t *testing.T) {
 	transfer := newTransfer(nil, nil)
 	transfer.transferConfig.Overwrite = false
 	transfer.transferConfig.Protocol = kProtocolVersion4
+
+	destPath := t.TempDir()
+	transfer.rootPath = destPath
 	defer transfer.deleteCreatedFiles()
 
 	archiveFiles := transfer.archiveSourceFiles(srcFiles)
@@ -162,7 +180,7 @@ func TestArchiveReadAndWrite(t *testing.T) {
 		require.Nil(err)
 		srcFile, err = unmarshalSourceFile(source)
 		require.Nil(err)
-		writer, name, err := transfer.createDirOrFile(os.TempDir(), srcFile, true)
+		writer, name, err := transfer.createDirOrFile(srcFile, true)
 		require.Nil(err)
 		var buffer bytes.Buffer
 		for {
@@ -185,7 +203,7 @@ func TestArchiveReadAndWrite(t *testing.T) {
 		}
 		_ = reader.Close()
 		_ = writer.Close()
-		savePath = append(savePath, filepath.Join(os.TempDir(), name))
+		savePath = append(savePath, filepath.Join(destPath, name))
 	}
 
 	f1, err = os.OpenFile(file1, os.O_RDWR, 0)
@@ -194,5 +212,196 @@ func TestArchiveReadAndWrite(t *testing.T) {
 	require.Nil(f1.Close())
 	for _, path := range savePath {
 		assertDirEqual(t, testPath, path)
+	}
+}
+
+type archiveTestFileWriter struct {
+	closeErr error
+	closed   bool
+}
+
+func (w *archiveTestFileWriter) Write(p []byte) (int, error) {
+	return len(p), nil
+}
+
+func (w *archiveTestFileWriter) Close() error {
+	w.closed = true
+	return w.closeErr
+}
+
+func (w *archiveTestFileWriter) getFile() *os.File {
+	return nil
+}
+
+func makeArchiveTestHeader(t *testing.T, srcFile *sourceFile) []byte {
+	t.Helper()
+
+	source, err := srcFile.marshalSourceFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []byte(encodeString(source) + "\n")
+}
+
+func newArchiveTestTransfer(root string) *trzszTransfer {
+	return &trzszTransfer{
+		rootPath: root,
+		transferConfig: transferConfig{
+			Overwrite: true,
+		},
+	}
+}
+
+func TestArchiveRejectsInvalidPath(t *testing.T) {
+	root := t.TempDir()
+
+	writer := &archiveFileWriter{
+		transfer: newArchiveTestTransfer(root),
+	}
+
+	header := makeArchiveTestHeader(t, &sourceFile{
+		RelPath: []string{"top", "..", "outside.txt"},
+	})
+
+	n, err := writer.Write(header)
+	if err == nil {
+		t.Fatal("expected an error for an invalid archive path")
+	}
+	if n != 0 {
+		t.Errorf("Write() returned %d bytes, want 0", n)
+	}
+
+	outsideFile := filepath.Join(root, "outside.txt")
+	if _, err := os.Stat(outsideFile); !os.IsNotExist(err) {
+		t.Errorf("unexpected file created: %s, stat error: %v", outsideFile, err)
+	}
+}
+
+func TestArchiveClosePreviousError(t *testing.T) {
+	root := t.TempDir()
+	top := filepath.Join(root, "top")
+	if err := os.Mkdir(top, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	closeErr := errors.New("close failed")
+	previous := &archiveTestFileWriter{
+		closeErr: closeErr,
+	}
+
+	writer := &archiveFileWriter{
+		transfer: newArchiveTestTransfer(root),
+		file:     previous,
+		name:     "previous.txt",
+	}
+
+	header := makeArchiveTestHeader(t, &sourceFile{
+		RelPath: []string{"top", "next.txt"},
+	})
+
+	n, err := writer.Write(header)
+	if err == nil {
+		t.Fatal("expected an error when closing the previous archive file")
+	}
+	if n != 0 {
+		t.Errorf("Write() returned %d bytes, want 0", n)
+	}
+	if !strings.Contains(err.Error(), "previous.txt") {
+		t.Errorf("error %q does not contain the previous file name", err)
+	}
+	if !strings.Contains(err.Error(), closeErr.Error()) {
+		t.Errorf("error %q does not contain the close error", err)
+	}
+	if !previous.closed {
+		t.Error("previous file was not closed")
+	}
+	if writer.file != nil {
+		t.Error("writer.file should be nil after the close attempt")
+	}
+
+	nextFile := filepath.Join(top, "next.txt")
+	if _, err := os.Stat(nextFile); !os.IsNotExist(err) {
+		t.Errorf("next file should not be created: %s, stat error: %v", nextFile, err)
+	}
+}
+
+func TestArchiveClosesPrevious(t *testing.T) {
+	root := t.TempDir()
+	top := filepath.Join(root, "top")
+	if err := os.Mkdir(top, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	previous := &archiveTestFileWriter{}
+
+	writer := &archiveFileWriter{
+		transfer: newArchiveTestTransfer(root),
+		file:     previous,
+		name:     "previous.txt",
+	}
+	defer func() { _ = writer.Close() }()
+
+	header := makeArchiveTestHeader(t, &sourceFile{
+		RelPath: []string{"top", "next.txt"},
+	})
+
+	n, err := writer.Write(header)
+	if err != nil {
+		t.Fatalf("Write() error: %v", err)
+	}
+	if n != len(header) {
+		t.Errorf("Write() returned %d bytes, want %d", n, len(header))
+	}
+	if !previous.closed {
+		t.Error("previous file was not closed")
+	}
+	if writer.file == nil {
+		t.Fatal("new archive file was not opened")
+	}
+	if writer.name != "next.txt" {
+		t.Errorf("writer.name = %q, want %q", writer.name, "next.txt")
+	}
+
+	nextFile := filepath.Join(top, "next.txt")
+	if _, err := os.Stat(nextFile); err != nil {
+		t.Errorf("next file was not created: %v", err)
+	}
+
+	if err := writer.Close(); err != nil {
+		t.Errorf("Close() error: %v", err)
+	}
+	if writer.file != nil {
+		t.Error("writer.file should be nil after Close")
+	}
+
+	// Close should be safe to call more than once.
+	if err := writer.Close(); err != nil {
+		t.Errorf("second Close() error: %v", err)
+	}
+}
+
+func TestArchiveCloseError(t *testing.T) {
+	closeErr := errors.New("final close failed")
+	underlying := &archiveTestFileWriter{
+		closeErr: closeErr,
+	}
+
+	writer := &archiveFileWriter{
+		file: underlying,
+		name: "last.txt",
+	}
+
+	err := writer.Close()
+	if err == nil {
+		t.Fatal("expected an error when closing the archive file")
+	}
+	if !strings.Contains(err.Error(), "last.txt") {
+		t.Errorf("error %q does not contain the file name", err)
+	}
+	if !strings.Contains(err.Error(), closeErr.Error()) {
+		t.Errorf("error %q does not contain the close error", err)
+	}
+	if !underlying.closed {
+		t.Error("underlying file was not closed")
 	}
 }

@@ -27,6 +27,8 @@ package trzsz
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -453,6 +455,200 @@ func TestFormatSavedFileNames(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := formatSavedFiles(tt.args.files, tt.args.dstPath)
 			assert.Equal(tt.want, got)
+		})
+	}
+}
+
+func TestIsPathWithinDir(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "dest")
+	if err := os.Mkdir(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	sep := string(filepath.Separator)
+
+	tests := []struct {
+		name      string
+		path      string
+		allowSame bool
+		want      bool
+	}{
+		{
+			name:      "same directory not allowed",
+			path:      root,
+			allowSame: false,
+			want:      false,
+		},
+		{
+			name:      "same directory allowed",
+			path:      root,
+			allowSame: true,
+			want:      true,
+		},
+		{
+			name:      "direct child",
+			path:      filepath.Join(root, "file.txt"),
+			allowSame: false,
+			want:      true,
+		},
+		{
+			name:      "nested child",
+			path:      filepath.Join(root, "sub", "file.txt"),
+			allowSame: false,
+			want:      true,
+		},
+		{
+			name:      "normalized child",
+			path:      root + sep + "sub" + sep + ".." + sep + "file.txt",
+			allowSame: false,
+			want:      true,
+		},
+		{
+			name:      "parent directory",
+			path:      filepath.Dir(root),
+			allowSame: true,
+			want:      false,
+		},
+		{
+			name:      "outside directory",
+			path:      filepath.Join(filepath.Dir(root), "outside"),
+			allowSame: true,
+			want:      false,
+		},
+		{
+			name:      "parent traversal",
+			path:      root + sep + ".." + sep + "outside",
+			allowSame: true,
+			want:      false,
+		},
+		{
+			name:      "sibling with common prefix",
+			path:      root + "-sibling" + sep + "file.txt",
+			allowSame: true,
+			want:      false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := isPathWithinDir(tt.path, root, tt.allowSame)
+			if got != tt.want {
+				t.Errorf("isPathWithinDir(%q, %q, %v) = %v, want %v",
+					tt.path, root, tt.allowSame, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestValidatePathComponent(t *testing.T) {
+	validNames := []string{
+		"file.txt",
+		"..hidden",
+		"nested..name",
+		"name with spaces",
+	}
+
+	for _, name := range validNames {
+		t.Run("valid_"+name, func(t *testing.T) {
+			if err := validatePathComponent(name); err != nil {
+				t.Errorf("validatePathComponent(%q) unexpected error: %v", name, err)
+			}
+		})
+	}
+
+	invalidNames := []string{
+		"",
+		".",
+		"..",
+		"../file.txt",
+		"dir/file.txt",
+		`dir\file.txt`,
+		"name\x00suffix",
+		string(os.PathSeparator) + "absolute",
+	}
+
+	if filepath.Separator == '\\' {
+		invalidNames = append(invalidNames,
+			"file.txt:stream",
+			"NUL",
+			"NUL.txt",
+			"COM1",
+			"LPT9",
+			"COM¹",
+			"file.txt.",
+			"file.txt ",
+			" file.txt",
+		)
+	}
+
+	// A drive-relative path is also invalid on Windows.
+	if filepath.VolumeName("C:relative") != "" {
+		invalidNames = append(invalidNames, "C:relative")
+	}
+
+	for _, name := range invalidNames {
+		t.Run("invalid_"+name, func(t *testing.T) {
+			if err := validatePathComponent(name); err == nil {
+				t.Errorf("validatePathComponent(%q) expected an error", name)
+			}
+		})
+	}
+}
+
+func TestValidateWindowsPathComponent(t *testing.T) {
+	tests := []struct {
+		name      string
+		component string
+		wantError bool
+	}{
+		{name: "ordinary name", component: "file.txt"},
+		{name: "hidden name", component: ".hidden"},
+		{name: "multiple dots", component: "foo..bar"},
+		{name: "internal spaces", component: "name with spaces"},
+		{name: "angle bracket", component: "bad<name"},
+		{name: "greater than", component: "bad>name"},
+		{name: "quote", component: `bad"name`},
+		{name: "pipe", component: "bad|name"},
+		{name: "question mark", component: "bad?name"},
+		{name: "asterisk", component: "bad*name"},
+		{name: "COM0", component: "COM0"},
+		{name: "COM10", component: "COM10"},
+		{name: "LPT10", component: "LPT10"},
+		{name: "CONSOLE", component: "CONSOLE"},
+
+		{name: "alternate data stream", component: "file.txt:stream", wantError: true},
+		{name: "colon", component: "file:", wantError: true},
+
+		{name: "CON", component: "CON", wantError: true},
+		{name: "PRN", component: "PRN", wantError: true},
+		{name: "AUX", component: "AUX", wantError: true},
+		{name: "NUL", component: "NUL", wantError: true},
+		{name: "device name with extension", component: "nul.txt", wantError: true},
+		{name: "device name with multiple extensions", component: "CON.tar.gz", wantError: true},
+		{name: "device name with spaces before extension", component: "NUL .txt", wantError: true},
+
+		{name: "COM1", component: "COM1", wantError: true},
+		{name: "COM9 with extension", component: "com9.log", wantError: true},
+		{name: "LPT1", component: "LPT1", wantError: true},
+		{name: "LPT9 with extension", component: "lpt9.log", wantError: true},
+		{name: "COM superscript", component: "COM¹", wantError: true},
+		{name: "LPT superscript", component: "LPT³", wantError: true},
+
+		{name: "console input", component: "CONIN$", wantError: true},
+		{name: "console output", component: "CONOUT$", wantError: true},
+
+		{name: "leading space", component: " file.txt", wantError: true},
+		{name: "trailing space", component: "file.txt ", wantError: true},
+		{name: "trailing dot", component: "file.txt.", wantError: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateWindowsPathComponent(tt.component)
+			if (err != nil) != tt.wantError {
+				t.Fatalf("validateWindowsPathComponent(%q) error = %v, wantError %v",
+					tt.component, err, tt.wantError)
+			}
 		})
 	}
 }

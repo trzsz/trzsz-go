@@ -276,9 +276,13 @@ ZmodemAutoRename = no
 
 - If the `DefaultDownloadPath` is not empty, downloading files will be saved to the path automatically instead of asking each time.
 
+  > ⚠️ **Security Warning:** Avoid setting `DefaultDownloadPath` when connecting to untrusted servers. If a server is compromised, an attacker could initiate file transfers and have files saved directly to the configured directory without prompting you to choose a destination. Existing files could also be overwritten if the attacker knows their filenames. Downloaded files are not executed automatically, but they could pose a security risk if you accidentally open or run them later.
+  >
+  > Leaving `DefaultDownloadPath` empty preserves the destination selection dialog for every incoming transfer. This gives you a chance to notice unexpected transfers and cancel them before any files are downloaded. Only configure a default download path for trusted servers.
+
 - The `AllowedAutoUploadDirs` configures the directories allowed for automatic upload (without popping up a file selection dialog). You can configure one or multiple paths separated by spaces. If a path contains spaces, wrap the entire path in single or double quotes. The configured paths must be absolute paths or start with `~/`.
 
-  > ⚠️ **Security Warning:** Please use this feature with caution. If you log into a malicious server, the server could stealthily steal all files under the configured directories without your confirmation.
+  > ⚠️ **Security Warning:** Use this feature with caution. If a server is compromised and the attacker knows or can guess the absolute paths of the configured directories, they could request that the client automatically upload files from those directories without prompting you for confirmation. Only include directories that you are comfortable allowing automatic uploads from, avoid directories containing sensitive files, and keep the configured paths as narrow as possible.
 
 - The default value of `DragFileUploadCommand` is `trz`, configure it to `trz -y` if you want to overwrite the existing files, configure it to `rz` if you want to use `rz` to upload.
 

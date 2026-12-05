@@ -187,10 +187,10 @@ func (t *trzszTransfer) newArchiveReader(srcFile *sourceFile) (fileReader, error
 
 type archiveFileWriter struct {
 	transfer *trzszTransfer
-	path     string
 	buf      []byte
 	file     fileWriter
 	left     int64
+	name     string
 }
 
 func (f *archiveFileWriter) Write(p []byte) (int, error) {
@@ -200,16 +200,19 @@ func (f *archiveFileWriter) Write(p []byte) (int, error) {
 		f.left -= int64(n)
 		return n, err
 	}
+
 	idx := bytes.IndexByte(p, '\n')
 	if idx < 0 {
 		f.buf = append(f.buf, p...)
 		return len(p), nil
 	}
+
 	hdr := p[:idx]
 	if f.buf != nil {
 		hdr = append(f.buf, hdr...)
 		f.buf = nil
 	}
+
 	jsonName, err := decodeString(string(hdr))
 	if err != nil {
 		return 0, simpleTrzszError("Decode archive header error: %v", err)
@@ -218,18 +221,37 @@ func (f *archiveFileWriter) Write(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	file, _, err := f.transfer.createDirOrFile(f.path, srcFile, true)
+
+	if f.file != nil {
+		if err := f.Close(); err != nil {
+			return 0, err
+		}
+	}
+
+	file, _, err := f.transfer.createDirOrFile(srcFile, true)
 	if err != nil {
 		return 0, err
 	}
+
 	f.file = file
 	f.left = srcFile.Size
+	f.name = srcFile.getFileName()
 	return idx + 1, nil
 }
 
 func (f *archiveFileWriter) Close() error {
-	if f.file != nil {
-		return f.file.Close()
+	file := f.file
+	name := f.name
+	f.file = nil
+	f.left = 0
+	f.name = ""
+
+	if file == nil {
+		return nil
+	}
+
+	if err := file.Close(); err != nil {
+		return simpleTrzszError("Close file [%s] error: %v", name, err)
 	}
 	return nil
 }
@@ -238,12 +260,12 @@ func (f *archiveFileWriter) getFile() *os.File {
 	return nil
 }
 
-func (t *trzszTransfer) newArchiveWriter(destPath string, srcFile *sourceFile, fullPath string) (fileWriter, error) {
+func (t *trzszTransfer) newArchiveWriter(localName string, srcFile *sourceFile, fullPath string) (fileWriter, error) {
 	if !srcFile.IsDir {
 		return nil, simpleTrzszError("Archive is not a directory: %s", srcFile.getFileName())
 	}
-	if err := t.doCreateDirectory(fullPath, srcFile.Perm); err != nil {
+	if err := t.doCreateDirectory(fullPath, localName, srcFile.Perm); err != nil {
 		return nil, err
 	}
-	return &archiveFileWriter{transfer: t, path: destPath}, nil
+	return &archiveFileWriter{transfer: t}, nil
 }

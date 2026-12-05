@@ -213,7 +213,11 @@ func (filter *TrzszFilter) SetAllowedAutoUploadDirs(dirs string) error {
 	if dirs != "" {
 		if info, err := os.Stat(dirs); err == nil && info.IsDir() {
 			candidateDirs = []string{dirs}
-		} else if paths, err := shlex.Split(dirs); err == nil {
+		} else {
+			paths, err := shlex.Split(dirs)
+			if err != nil {
+				return fmt.Errorf("parse allowed upload directories failed: %v", err)
+			}
 			candidateDirs = paths
 		}
 	}
@@ -589,7 +593,7 @@ func (filter *TrzszFilter) checkAutoUploadAllowed(files []string) error {
 
 		allowed := false
 		for _, absDir := range *allowedDirs {
-			if isPathWithinDir(file, absDir) {
+			if isPathWithinDir(file, absDir, true) {
 				allowed = true
 				break
 			}

@@ -108,6 +108,7 @@ type trzszTransfer struct {
 	transferConfig   transferConfig
 	trzszFilter      *TrzszFilter
 	createdFiles     []string
+	rootPath         string
 	tunnelConnected  bool
 	tunnelConn       atomic.Pointer[net.Conn]
 	tunnelInitWG     sync.WaitGroup
@@ -1017,15 +1018,45 @@ func (t *trzszTransfer) addCreatedFiles(path string) {
 	t.createdFiles = append(t.createdFiles, path)
 }
 
-func (t *trzszTransfer) doCreateFile(path string, truncate bool, perm *uint32) (fileWriter, error) {
+func (t *trzszTransfer) doCreateFile(path string, localName string, truncate bool, perm *uint32) (fileWriter, error) {
+	localPath := filepath.Join(t.rootPath, localName)
+	if !isPathWithinDir(localPath, t.rootPath, false) || !isPathWithinDir(path, localPath, true) {
+		return nil, simpleTrzszError("Invalid destination path: %s", path)
+	}
+
+	info, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, simpleTrzszError("Lstat path [%s] failed: %v", path, err)
+	}
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			if err := os.Remove(path); err != nil {
+				return nil, simpleTrzszError("Remove symlink [%s] failed: %v", path, err)
+			}
+		} else {
+			if !info.Mode().IsRegular() {
+				return nil, simpleTrzszError("Not a regular file: %s", path)
+			}
+			if truncate && perm != nil {
+				fileMode := fs.FileMode(*perm&0777) | 0600
+				if !sameFileMode(info, fileMode) {
+					if err := os.Chmod(path, fileMode); err != nil {
+						return nil, simpleTrzszError("Chmod path [%s] failed: %v", path, err)
+					}
+				}
+			}
+		}
+	}
+
 	flag := os.O_RDWR | os.O_CREATE
 	if truncate {
 		flag |= os.O_TRUNC
 	}
 	fileMode := fs.FileMode(0644)
 	if perm != nil {
-		fileMode = fs.FileMode(*perm) | 0600
+		fileMode = fs.FileMode(*perm&0777) | 0600
 	}
+
 	file, err := os.OpenFile(path, flag, fileMode)
 	if err != nil {
 		if e, ok := err.(*fs.PathError); ok {
@@ -1039,51 +1070,87 @@ func (t *trzszTransfer) doCreateFile(path string, truncate bool, perm *uint32) (
 		}
 		return nil, simpleTrzszError("Create file [%s] failed: %v", path, err)
 	}
+
 	t.addCreatedFiles(path)
 	return &simpleFileWriter{file}, nil
 }
 
-func (t *trzszTransfer) doCreateDirectory(path string, perm *uint32) error {
-	stat, err := os.Stat(path)
-	if os.IsNotExist(err) {
-		fileMode := fs.FileMode(0755)
-		if perm != nil {
-			fileMode = fs.FileMode(*perm) | 0700
+func (t *trzszTransfer) doCreateDirectory(path string, localName string, perm *uint32) error {
+	localPath := filepath.Join(t.rootPath, localName)
+	if !isPathWithinDir(localPath, t.rootPath, false) || !isPathWithinDir(path, localPath, true) {
+		return simpleTrzszError("Invalid destination path: %s", path)
+	}
+
+	info, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return simpleTrzszError("Lstat path [%s] failed: %v", path, err)
+	}
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			if err := os.Remove(path); err != nil {
+				return simpleTrzszError("Remove symlink [%s] failed: %v", path, err)
+			}
+		} else {
+			if !info.IsDir() {
+				return simpleTrzszError("Not a directory: %s", path)
+			}
+			if perm != nil {
+				fileMode := fs.FileMode(*perm&0777) | 0700
+				if !sameFileMode(info, fileMode) {
+					if err := os.Chmod(path, fileMode); err != nil {
+						return simpleTrzszError("Chmod path [%s] failed: %v", path, err)
+					}
+				}
+			}
+			return nil
 		}
-		err := os.MkdirAll(path, fileMode)
-		if err != nil {
-			return err
-		}
-		t.addCreatedFiles(path)
-		return nil
-	} else if err != nil {
+	}
+
+	fileMode := fs.FileMode(0755)
+	if perm != nil {
+		fileMode = fs.FileMode(*perm&0777) | 0700
+	}
+	if err := os.Mkdir(path, fileMode); err != nil {
 		return err
 	}
-	if !stat.IsDir() {
-		return simpleTrzszError("Not a directory: %s", path)
-	}
+
+	t.addCreatedFiles(path)
 	return nil
 }
 
-func (t *trzszTransfer) createFile(path, fileName string, truncate bool, perm *uint32) (fileWriter, string, error) {
+func (t *trzszTransfer) createFile(fileName string, truncate bool, perm *uint32) (fileWriter, string, error) {
+	if err := validatePathComponent(fileName); err != nil {
+		return nil, "", err
+	}
+
 	var localName string
 	if t.transferConfig.Overwrite {
 		localName = fileName
 	} else {
 		var err error
-		localName, err = getNewName(path, fileName)
+		localName, err = getNewName(t.rootPath, fileName)
 		if err != nil {
 			return nil, "", err
 		}
 	}
-	file, err := t.doCreateFile(filepath.Join(path, localName), truncate, perm)
+
+	file, err := t.doCreateFile(filepath.Join(t.rootPath, localName), localName, truncate, perm)
 	if err != nil {
 		return nil, "", err
 	}
 	return file, localName, nil
 }
 
-func (t *trzszTransfer) createDirOrFile(path string, srcFile *sourceFile, truncate bool) (fileWriter, string, error) {
+func (t *trzszTransfer) createDirOrFile(srcFile *sourceFile, truncate bool) (fileWriter, string, error) {
+	if srcFile == nil || len(srcFile.RelPath) == 0 || srcFile.PathID < 0 {
+		return nil, "", simpleTrzszError("Invalid file metadata")
+	}
+	for _, component := range srcFile.RelPath {
+		if err := validatePathComponent(component); err != nil {
+			return nil, "", err
+		}
+	}
+
 	var localName string
 	if t.transferConfig.Overwrite {
 		localName = srcFile.RelPath[0]
@@ -1092,7 +1159,7 @@ func (t *trzszTransfer) createDirOrFile(path string, srcFile *sourceFile, trunca
 			localName = v
 		} else {
 			var err error
-			localName, err = getNewName(path, srcFile.RelPath[0])
+			localName, err = getNewName(t.rootPath, srcFile.RelPath[0])
 			if err != nil {
 				return nil, "", err
 			}
@@ -1102,17 +1169,23 @@ func (t *trzszTransfer) createDirOrFile(path string, srcFile *sourceFile, trunca
 
 	var fullPath string
 	if len(srcFile.RelPath) > 1 {
-		p := filepath.Join(append([]string{path, localName}, srcFile.RelPath[1:len(srcFile.RelPath)-1]...)...)
-		if err := t.doCreateDirectory(p, srcFile.Perm); err != nil {
+		path := filepath.Join(t.rootPath, localName)
+		if err := t.doCreateDirectory(path, localName, nil); err != nil {
 			return nil, "", err
 		}
-		fullPath = filepath.Join(p, srcFile.getFileName())
+		for _, component := range srcFile.RelPath[1 : len(srcFile.RelPath)-1] {
+			path = filepath.Join(path, component)
+			if err := t.doCreateDirectory(path, localName, nil); err != nil {
+				return nil, "", err
+			}
+		}
+		fullPath = filepath.Join(path, srcFile.getFileName())
 	} else {
-		fullPath = filepath.Join(path, localName)
+		fullPath = filepath.Join(t.rootPath, localName)
 	}
 
 	if srcFile.Archive {
-		file, err := t.newArchiveWriter(path, srcFile, fullPath)
+		file, err := t.newArchiveWriter(localName, srcFile, fullPath)
 		if err != nil {
 			return nil, "", err
 		}
@@ -1120,20 +1193,20 @@ func (t *trzszTransfer) createDirOrFile(path string, srcFile *sourceFile, trunca
 	}
 
 	if srcFile.IsDir {
-		if err := t.doCreateDirectory(fullPath, srcFile.Perm); err != nil {
+		if err := t.doCreateDirectory(fullPath, localName, srcFile.Perm); err != nil {
 			return nil, "", err
 		}
 		return nil, localName, nil
 	}
 
-	file, err := t.doCreateFile(fullPath, truncate, srcFile.Perm)
+	file, err := t.doCreateFile(fullPath, localName, truncate, srcFile.Perm)
 	if err != nil {
 		return nil, "", err
 	}
 	return file, localName, nil
 }
 
-func (t *trzszTransfer) recvFileName(path string, progress progressCallback) (fileWriter, string, error) {
+func (t *trzszTransfer) recvFileName(progress progressCallback) (fileWriter, string, error) {
 	fileName, err := t.recvString("NAME", false, t.getNewTimeout())
 	if err != nil {
 		return nil, "", err
@@ -1148,9 +1221,9 @@ func (t *trzszTransfer) recvFileName(path string, progress progressCallback) (fi
 			return nil, "", err
 		}
 		fileName = srcFile.getFileName()
-		file, localName, err = t.createDirOrFile(path, srcFile, true)
+		file, localName, err = t.createDirOrFile(srcFile, true)
 	} else {
-		file, localName, err = t.createFile(path, fileName, true, nil)
+		file, localName, err = t.createFile(fileName, true, nil)
 	}
 	if err != nil {
 		return nil, "", err
@@ -1230,6 +1303,12 @@ func (t *trzszTransfer) recvFileMD5(digest []byte, progress progressCallback) er
 }
 
 func (t *trzszTransfer) recvFiles(path string, progress progressCallback) ([]string, error) {
+	root, err := filepath.Abs(path)
+	if err != nil {
+		return nil, simpleTrzszError("Invalid destination directory [%s]: %v", path, err)
+	}
+	t.rootPath = root
+
 	num, err := t.recvFileNum(progress)
 	if err != nil {
 		return nil, err
@@ -1241,9 +1320,9 @@ func (t *trzszTransfer) recvFiles(path string, progress progressCallback) ([]str
 		var file fileWriter
 		var localName string
 		if t.transferConfig.Protocol >= kProtocolVersion3 {
-			file, localName, err = t.recvFileNameV3(path, progress)
+			file, localName, err = t.recvFileNameV3(progress)
 		} else {
-			file, localName, err = t.recvFileName(path, progress)
+			file, localName, err = t.recvFileName(progress)
 		}
 		if err != nil {
 			return nil, err

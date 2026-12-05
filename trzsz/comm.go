@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -440,15 +441,23 @@ func getNewName(path, name string) (string, error) {
 		return "", simpleTrzszError("File name too long: %s", name)
 	}
 
-	if _, err := os.Stat(filepath.Join(path, name)); os.IsNotExist(err) {
+	filePath := filepath.Join(path, name)
+	if _, err := os.Lstat(filePath); os.IsNotExist(err) {
 		return name, nil
+	} else if err != nil {
+		return "", simpleTrzszError("Lstat path [%s] failed: %v", filePath, err)
 	}
+
 	for i := range 1000 {
 		newName := fmt.Sprintf("%s.%d", name, i)
-		if _, err := os.Stat(filepath.Join(path, newName)); os.IsNotExist(err) {
+		newPath := filepath.Join(path, newName)
+		if _, err := os.Lstat(newPath); os.IsNotExist(err) {
 			return newName, nil
+		} else if err != nil {
+			return "", simpleTrzszError("Lstat path [%s] failed: %v", newPath, err)
 		}
 	}
+
 	return "", simpleTrzszError("Fail to assign new file name to %s", name)
 }
 
@@ -467,13 +476,88 @@ func resolveAbsoluteDir(path string) (string, error) {
 	return path, nil
 }
 
-func isPathWithinDir(absPath, absDir string) bool {
-	rel, err := filepath.Rel(absDir, absPath)
+func sameFileMode(info fs.FileInfo, mode fs.FileMode) bool {
+	current := info.Mode().Perm()
+	if runtime.GOOS == "windows" {
+		return current&0200 == mode&0200
+	}
+	return current == mode
+}
+
+// isPathWithinDir reports whether path is inside dir. If allowSame is true,
+// path may also refer to dir itself. Symbolic links are not resolved.
+func isPathWithinDir(path, dir string, allowSame bool) bool {
+	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return false
 	}
 
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+
+	rel, err := filepath.Rel(absDir, absPath)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return allowSame
+	}
+
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// validatePathComponent returns an error if name is not a single path component.
+func validatePathComponent(name string) error {
+	if name == "" || name == "." || name == ".." ||
+		strings.ContainsAny(name, "/\\\x00") ||
+		filepath.IsAbs(name) ||
+		filepath.VolumeName(name) != "" {
+		return simpleTrzszError("Invalid path component %q", name)
+	}
+	if runtime.GOOS == "windows" {
+		return validateWindowsPathComponent(name)
+	}
+	return nil
+}
+
+// validateWindowsPathComponent rejects names that Windows may interpret
+// as alternate data streams, device names, or different file names.
+func validateWindowsPathComponent(name string) error {
+	if strings.ContainsRune(name, ':') ||
+		strings.HasPrefix(name, " ") ||
+		strings.HasSuffix(name, " ") ||
+		strings.HasSuffix(name, ".") ||
+		isWindowsDeviceName(name) {
+		return simpleTrzszError("Invalid path component %q", name)
+	}
+	return nil
+}
+
+func isWindowsDeviceName(name string) bool {
+	// Windows reserves device names even when followed by an extension.
+	base := name
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	base = strings.ToUpper(strings.TrimRight(base, " ."))
+
+	switch base {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+
+	for _, prefix := range []string{"COM", "LPT"} {
+		if strings.HasPrefix(base, prefix) {
+			switch strings.TrimPrefix(base, prefix) {
+			case "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³":
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func warning(format string, a ...any) {

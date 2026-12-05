@@ -320,7 +320,7 @@ func (t *trzszTransfer) recvPrefixHash(writer fileWriter, srcFile *sourceFile, t
 	return nil
 }
 
-func (t *trzszTransfer) recvFileNameV3(path string, progress progressCallback) (fileWriter, string, error) {
+func (t *trzszTransfer) recvFileNameV3(progress progressCallback) (fileWriter, string, error) {
 	jsonName, err := t.recvString("NAME", false, t.getNewTimeout())
 	if err != nil {
 		return nil, "", err
@@ -329,7 +329,7 @@ func (t *trzszTransfer) recvFileNameV3(path string, progress progressCallback) (
 	if err != nil {
 		return nil, "", err
 	}
-	file, localName, err := t.createDirOrFile(path, srcFile, false)
+	file, localName, err := t.createDirOrFile(srcFile, false)
 	if err != nil {
 		return nil, "", err
 	}

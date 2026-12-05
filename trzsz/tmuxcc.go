@@ -122,7 +122,7 @@ func convertToHexStrings(data []byte) []byte {
 		if b == 0 {
 			buf.WriteString("C-Space")
 		} else {
-			buf.WriteString(fmt.Sprintf("%#x", b))
+			fmt.Fprintf(&buf, "%#x", b)
 		}
 	}
 	return buf.Bytes()

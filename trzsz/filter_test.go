@@ -109,3 +109,15 @@ func TestDetectOSC52(t *testing.T) {
 	filter.detectOSC52([]byte("\x1b]52;c;ABC\a"))
 	writer.assertBufferEqual(0, "ABC")
 }
+
+func TestSetAllowedAutoUploadDirsInvalidSyntax(t *testing.T) {
+	filter := &TrzszFilter{}
+
+	err := filter.SetAllowedAutoUploadDirs(`"/tmp/test`)
+	if err == nil {
+		t.Fatal("expected an error for invalid directory list")
+	}
+	if !strings.Contains(err.Error(), "parse allowed upload directories failed") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}

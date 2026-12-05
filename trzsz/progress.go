@@ -96,22 +96,22 @@ func convertTimeToString(seconds float64) string {
 	var b strings.Builder
 	if seconds >= 3600 {
 		hour := math.Floor(seconds / 3600)
-		b.WriteString(fmt.Sprintf("%.0f:", hour))
+		fmt.Fprintf(&b, "%.0f:", hour)
 		seconds -= (hour * 3600)
 	}
 
 	minute := math.Floor(seconds / 60)
 	if minute >= 10 {
-		b.WriteString(fmt.Sprintf("%.0f:", minute))
+		fmt.Fprintf(&b, "%.0f:", minute)
 	} else {
-		b.WriteString(fmt.Sprintf("0%.0f:", minute))
+		fmt.Fprintf(&b, "0%.0f:", minute)
 	}
 
 	second := seconds - (minute * 60)
 	if second >= 10 {
-		b.WriteString(fmt.Sprintf("%.0f", second))
+		fmt.Fprintf(&b, "%.0f", second)
 	} else {
-		b.WriteString(fmt.Sprintf("0%.0f", second))
+		fmt.Fprintf(&b, "0%.0f", second)
 	}
 
 	return b.String()
