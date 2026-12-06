@@ -1,3 +1,9 @@
+trzsz (1.2.1) trusty; urgency=high
+
+  * trzsz-go v1.2.1
+
+ -- Lonny Wong <lonnywong@qq.com>  Sun, 06 Dec 2026 08:55:28 +0800
+
 trzsz (1.2.0) trusty; urgency=medium
 
   * trzsz-go v1.2.0
