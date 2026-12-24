@@ -599,7 +599,16 @@ func checkTmux() (tmuxModeType, *os.File, int32, error) {
 		}
 	}
 
-	if controlMode == "1" || tmuxTty[0] != '/' {
+	if controlMode == "1" {
+		return tmuxControlMode, os.Stdout, int32(tmuxPaneWidth), nil
+	}
+	// TMUX may remain in the environment after leaving tmux (e.g. a detached
+	// session whose server is still running). In that case tmux prints an empty
+	// client_tty, and indexing tmuxTty[0] would panic.
+	if len(tmuxTty) == 0 {
+		return noTmuxMode, os.Stdout, -1, nil
+	}
+	if tmuxTty[0] != '/' {
 		return tmuxControlMode, os.Stdout, int32(tmuxPaneWidth), nil
 	}
 	if _, err := os.Stat(tmuxTty); os.IsNotExist(err) {

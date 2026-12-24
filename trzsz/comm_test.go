@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -649,6 +650,40 @@ func TestValidateWindowsPathComponent(t *testing.T) {
 				t.Fatalf("validateWindowsPathComponent(%q) error = %v, wantError %v",
 					tt.component, err, tt.wantError)
 			}
+		})
+	}
+}
+
+func TestCheckTmuxEmptyClientTty(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell stub for tmux")
+	}
+
+	tests := []struct {
+		name        string
+		output      string
+		wantMode    tmuxModeType
+		wantColumns int32
+	}{
+		{name: "no client in detached tmux server", output: ":0:80", wantMode: noTmuxMode, wantColumns: -1},
+		{name: "control mode with empty tty", output: ":1:80", wantMode: tmuxControlMode, wantColumns: 80},
+		{name: "relative tty", output: "not-a-tty:0:80", wantMode: tmuxControlMode, wantColumns: 80},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stub := filepath.Join(dir, "tmux")
+			content := "#!/bin/sh\nprintf '%s\\n' '" + tt.output + "'\n"
+			require.NoError(t, os.WriteFile(stub, []byte(content), 0755))
+			t.Setenv("PATH", dir)
+			t.Setenv("TMUX", "/tmp/fake-tmux-socket,1234,0")
+
+			mode, stdout, columns, err := checkTmux()
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantMode, mode)
+			assert.Equal(t, os.Stdout, stdout)
+			assert.Equal(t, tt.wantColumns, columns)
 		})
 	}
 }
