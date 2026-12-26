@@ -37,6 +37,10 @@ import (
 
 const kPrefixHashStep = 10 * 1024 * 1024
 
+const kMaxHashStep = 20 * 1024 * 1024
+
+const kMinHashStep = 100 * 1024
+
 type prefixHash struct {
 	Step int64  `json:"step"`
 	Hash string `json:"hash"`
@@ -276,6 +280,7 @@ func (t *trzszTransfer) recvPrefixHash(writer fileWriter, srcFile *sourceFile, t
 	match := true
 	hasher := md5.New()
 	matchStep := int64(0)
+	maxStep := min(size, srcFile.Size, tgtFile.Size)
 	for {
 		hash, err := t.recvHash()
 		if err != nil {
@@ -289,14 +294,18 @@ func (t *trzszTransfer) recvPrefixHash(writer fileWriter, srcFile *sourceFile, t
 		}
 
 		step := hash.Step - matchStep
-		buffer := make([]byte, step)
-		n, err := io.ReadFull(file, buffer)
-		if err != nil {
-			return err
+		if hash.Step <= matchStep || hash.Step > maxStep || step > kMaxHashStep || step < kMinHashStep {
+			match = false
+		} else {
+			buffer := make([]byte, step)
+			n, err := io.ReadFull(file, buffer)
+			if err != nil {
+				return err
+			}
+			hasher.Write(buffer[:n])
+			match = hash.Hash == fmt.Sprintf("%x", hasher.Sum(nil))
 		}
-		hasher.Write(buffer[:n])
 
-		match = hash.Hash == fmt.Sprintf("%x", hasher.Sum(nil))
 		if match {
 			matchStep = hash.Step
 			if progress != nil {
