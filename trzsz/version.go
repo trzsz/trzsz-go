@@ -24,4 +24,4 @@ SOFTWARE.
 
 package trzsz
 
-const kTrzszVersion = "1.2.1"
+const kTrzszVersion = "1.2.2"
