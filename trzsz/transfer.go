@@ -1128,7 +1128,7 @@ func (t *trzszTransfer) createFile(fileName string, truncate bool, perm *uint32)
 		localName = fileName
 	} else {
 		var err error
-		localName, err = getNewName(t.rootPath, fileName)
+		localName, err = getNewName(t.rootPath, fileName, false)
 		if err != nil {
 			return nil, "", err
 		}
@@ -1159,7 +1159,8 @@ func (t *trzszTransfer) createDirOrFile(srcFile *sourceFile, truncate bool) (fil
 			localName = v
 		} else {
 			var err error
-			localName, err = getNewName(t.rootPath, srcFile.RelPath[0])
+			isDir := srcFile.IsDir || len(srcFile.RelPath) > 1
+			localName, err = getNewName(t.rootPath, srcFile.RelPath[0], isDir)
 			if err != nil {
 				return nil, "", err
 			}

@@ -652,6 +652,84 @@ func TestCreateKeepsParentPerm(t *testing.T) {
 	}
 }
 
+func TestCreateDuplicateFileName(t *testing.T) {
+	for _, tc := range []struct{ style, name, want string }{
+		{"", "report.csv", "report.csv.0"},
+		{"other", "report.csv", "report.csv.0"},
+		{"before-ext", "report.csv", "report (1).csv"},
+		{"before-ext", "成绩.final.CSV", "成绩.final (1).CSV"},
+		{"before-ext", ".env.local", ".env (1).local"},
+		{"before-ext", "Makefile", "Makefile.0"},
+		{"before-ext", ".bashrc", ".bashrc.0"},
+	} {
+		t.Run(tc.name+"-"+tc.style, func(t *testing.T) {
+			t.Setenv("TRZSZ_RENAME_STYLE", tc.style)
+			root := t.TempDir()
+			transfer := newPathTestTransfer(root)
+			transfer.transferConfig.Overwrite = false
+			for _, want := range []string{tc.name, tc.want} {
+				f, name, err := transfer.createFile(tc.name, true, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if name != want {
+					t.Fatalf("local name = %q, want %q", name, want)
+				}
+				if _, err := os.Stat(filepath.Join(root, want)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestCreateBeforeExtInDirectoryMode(t *testing.T) {
+	t.Setenv("TRZSZ_RENAME_STYLE", "before-ext")
+	root := t.TempDir()
+	for _, name := range []string{"report.csv", "report (1).csv"} {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transfer := newPathTestTransfer(root)
+	transfer.transferConfig.Overwrite = false
+	file, name, err := transfer.createDirOrFile(&sourceFile{RelPath: []string{"report.csv"}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if name != "report (2).csv" {
+		t.Fatalf("local name = %q, want report (2).csv", name)
+	}
+
+	// The first entry can be the directory itself or a file inside it.
+	if err := os.Mkdir(filepath.Join(root, "logs.2026"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for i, src := range []*sourceFile{
+		{PathID: 1, RelPath: []string{"logs.2026"}, IsDir: true},
+		{PathID: 2, RelPath: []string{"logs.2026", "report.csv"}},
+	} {
+		f, local, err := transfer.createDirOrFile(src, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f != nil {
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if want := []string{"logs.2026.0", "logs.2026.1"}[i]; local != want {
+			t.Fatalf("directory name = %q, want %q", local, want)
+		}
+	}
+}
+
 func TestCreateReusesLocalName(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, "top"), 0755); err != nil {
@@ -1020,7 +1098,7 @@ func TestGetNewNameReturnsLstatError(t *testing.T) {
 	}
 
 	target := filepath.Join(notDir, "file.txt")
-	_, err := getNewName(notDir, "file.txt")
+	_, err := getNewName(notDir, "file.txt", false)
 	if err == nil {
 		t.Fatal("expected an Lstat error")
 	}
