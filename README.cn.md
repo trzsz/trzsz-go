@@ -289,7 +289,7 @@ ZmodemAutoRename = no
 
 - `ZmodemAutoRename` 用于配置在使用 Zmodem（`rz`/`sz`）传输文件遇到同名冲突时，是否自动重命名文件（对应 `-E` 选项）。支持的有效值为 `on`、`true`、`yes`、`1`、`off`、`false`、`no` 和 `0`（不区分大小写），默认为 `no`。
 
-在接收端设置环境变量 `TRZSZ_RENAME_STYLE=before-ext`，遇到同名文件时可保留最后一个扩展名。例如再次接收 `report.csv` 时，依次保存为 `report (1).csv`、`report (2).csv`。默认依次保存为 `report.csv.0`、`report.csv.1`。目录、无扩展名文件和 `.bashrc` 这类文件仍按默认方式编号。覆盖模式不受影响。
+在接收端设置环境变量 `TRZSZ_RENAME_STYLE=before-ext`，遇到同名文件时可保留最后一个扩展名。例如再次接收 `report.csv` 时，依次保存为 `report (1).csv`、`report (2).csv`。默认依次保存为 `report.csv.0`、`report.csv.1`。启用此选项后，如果带括号的编号会使文件名超过 255 字节，就将原有的数字后缀放在扩展名前，例如 `report.0.csv`。目录、无扩展名文件和 `.bashrc` 这类文件仍按默认方式编号。覆盖模式不受影响。
 
 ## 常见问题
 

@@ -652,6 +652,31 @@ func TestCreateKeepsParentPerm(t *testing.T) {
 	}
 }
 
+func TestDuplicateFileNameNearLimit(t *testing.T) {
+	t.Setenv("TRZSZ_RENAME_STYLE", "before-ext")
+	root := t.TempDir()
+	for _, size := range []int{251, 252, 253} {
+		stem := strings.Repeat("a", size-len(".csv"))
+		name := stem + ".csv"
+		want := []string{name, stem + ".0.csv", stem + ".1.csv"}
+		if size == 251 {
+			want = []string{name, stem + " (1).csv", stem + " (2).csv"}
+		}
+		for _, expected := range want {
+			got, err := getNewName(root, name, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != expected {
+				t.Fatalf("duplicate of %d-byte name: got %q, want %q", size, got, expected)
+			}
+			if err := os.WriteFile(filepath.Join(root, got), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 func TestCreateDuplicateFileName(t *testing.T) {
 	for _, tc := range []struct{ style, name, want string }{
 		{"", "report.csv", "report.csv.0"},

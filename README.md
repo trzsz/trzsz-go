@@ -290,7 +290,7 @@ ZmodemAutoRename = no
 
 - The `ZmodemAutoRename` configures whether to automatically rename files when file name conflicts occur during Zmodem (`rz`/`sz`) transfers (corresponding to the `-E` option). Valid values are `on`, `true`, `yes`, `1`, `off`, `false`, `no`, and `0`. The default value is `no`.
 
-To keep the last file extension when receiving a duplicate file, set the environment variable `TRZSZ_RENAME_STYLE=before-ext` on the receiving side. For example, another `report.csv` becomes `report (1).csv`, then `report (2).csv`. By default it becomes `report.csv.0`, then `report.csv.1`. Directories, files without an extension and names like `.bashrc` keep the default numbering. Overwrite mode is unchanged.
+To keep the last file extension when receiving a duplicate file, set the environment variable `TRZSZ_RENAME_STYLE=before-ext` on the receiving side. For example, another `report.csv` becomes `report (1).csv`, then `report (2).csv`. By default it becomes `report.csv.0`, then `report.csv.1`. With `before-ext`, if the parenthesized number would take the name over 255 bytes, the usual numeric suffix goes before the extension instead, as in `report.0.csv`. Directories, files without an extension and names like `.bashrc` keep the default numbering. Overwrite mode is unchanged.
 
 ### Trouble shooting
 
