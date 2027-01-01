@@ -30,7 +30,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 	"sync/atomic"
 )
@@ -93,7 +92,7 @@ func (t *trzszTransfer) recvHashAck() (*prefixHashAck, error) {
 }
 
 func (t *trzszTransfer) pipelineSendHash(ctx context.Context, cancel context.CancelCauseFunc,
-	stopNow *atomic.Bool, file *os.File, size int64) *sync.WaitGroup {
+	stopNow *atomic.Bool, file File, size int64) *sync.WaitGroup {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		step := int64(0)
@@ -163,7 +162,7 @@ func (t *trzszTransfer) pipelineRecvHashAck(ctx context.Context, cancel context.
 	return matchChan
 }
 
-func (t *trzszTransfer) sendPrefixHash(file *os.File, srcFile *sourceFile, tgtFile *targetFile,
+func (t *trzszTransfer) sendPrefixHash(file File, srcFile *sourceFile, tgtFile *targetFile,
 	progress progressCallback) (int64, error) {
 	if tgtFile.Size <= 0 || file == nil {
 		return srcFile.Size, nil
@@ -242,7 +241,11 @@ func (t *trzszTransfer) sendFileNameV3(srcFile *sourceFile, progress progressCal
 		return nil, tgtFile.Name, nil
 	}
 
-	file, err := os.Open(srcFile.AbsPath)
+	if srcFile.stream != nil {
+		return t.sendStreamFileName(srcFile, tgtFile, progress)
+	}
+
+	file, err := t.fileSystem().Open(srcFile.AbsPath)
 	if err != nil {
 		return nil, "", err
 	}
@@ -254,6 +257,34 @@ func (t *trzszTransfer) sendFileNameV3(srcFile *sourceFile, progress progressCal
 	}
 
 	return &simpleFileReader{file, size}, tgtFile.Name, nil
+}
+
+// sendStreamFileName sends a host-provided in-memory file. Prefix-hash resume
+// is only possible when the reader is seekable; a forward-only reader cannot
+// rewind to the server-matched offset, so an existing remote target is an
+// error rather than blocking the protocol waiting for hashes.
+func (t *trzszTransfer) sendStreamFileName(srcFile *sourceFile, tgtFile *targetFile,
+	progress progressCallback) (fileReader, string, error) {
+	file := newStreamFileReader(srcFile)
+
+	if tgtFile.Size <= 0 {
+		return file, tgtFile.Name, nil
+	}
+
+	if _, ok := srcFile.stream.(io.Seeker); !ok {
+		_ = file.Close()
+		return nil, "", simpleTrzszError(
+			"Cannot resume upload of [%s]: the stream reader is not seekable and the remote file already has %d bytes",
+			srcFile.getFileName(), tgtFile.Size)
+	}
+
+	remaining, err := t.sendPrefixHash(file, srcFile, tgtFile, progress)
+	if err != nil {
+		_ = file.Close()
+		return nil, "", err
+	}
+	file.size = remaining
+	return file, tgtFile.Name, nil
 }
 
 func (t *trzszTransfer) recvPrefixHash(writer fileWriter, srcFile *sourceFile, tgtFile *targetFile,
@@ -347,8 +378,7 @@ func (t *trzszTransfer) recvFileNameV3(progress progressCallback) (fileWriter, s
 	if file != nil && file.getFile() != nil {
 		stat, err := file.getFile().Stat()
 		if err != nil {
-			_ = file.Close()
-			return nil, "", err
+			return nil, "", t.finishFile(file, err)
 		}
 		size = stat.Size()
 	}
@@ -356,17 +386,11 @@ func (t *trzszTransfer) recvFileNameV3(progress progressCallback) (fileWriter, s
 	tgtFile := &targetFile{Name: localName, Size: size}
 	target, err := tgtFile.marshalTargetFile()
 	if err != nil {
-		if file != nil {
-			_ = file.Close()
-		}
-		return nil, "", err
+		return nil, "", t.finishFile(file, err)
 	}
 
 	if err := t.sendString("SUCC", target); err != nil {
-		if file != nil {
-			_ = file.Close()
-		}
-		return nil, "", err
+		return nil, "", t.finishFile(file, err)
 	}
 
 	if progress != nil {
@@ -374,10 +398,7 @@ func (t *trzszTransfer) recvFileNameV3(progress progressCallback) (fileWriter, s
 	}
 
 	if err := t.recvPrefixHash(file, srcFile, tgtFile, progress); err != nil {
-		if file != nil {
-			_ = file.Close()
-		}
-		return nil, "", err
+		return nil, "", t.finishFile(file, err)
 	}
 
 	return file, localName, nil

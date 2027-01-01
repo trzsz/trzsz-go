@@ -274,8 +274,8 @@ func (e *trzszError) isStopAndDelete() bool {
 	return e.message == errStoppedAndDeleted.message
 }
 
-func checkPathWritable(path string) error {
-	info, err := os.Stat(path)
+func checkPathWritable(fsys FileSystem, path string) error {
+	info, err := fsys.Stat(path)
 	if os.IsNotExist(err) {
 		return simpleTrzszError("No such directory: %s", path)
 	} else if err != nil {
@@ -284,7 +284,7 @@ func checkPathWritable(path string) error {
 	if !info.IsDir() {
 		return simpleTrzszError("Not a directory: %s", path)
 	}
-	if syscallAccessWok(path) != nil {
+	if access, ok := fsys.(FileSystemAccess); ok && access.CheckWritable(path) != nil {
 		return simpleTrzszError("No permission to write: %s", path)
 	}
 	return nil
@@ -300,6 +300,10 @@ type sourceFile struct {
 	Perm     *uint32       `json:"perm"`
 	Header   string        `json:"-"`
 	SubFiles []*sourceFile `json:"-"`
+	// stream provides the file bytes from an in-memory reader instead of
+	// opening AbsPath on the filesystem. It is never serialized and is only
+	// populated for host-supplied byte-stream uploads (see UploadReaders).
+	stream io.Reader `json:"-"`
 }
 
 func (f *sourceFile) getFileName() string {
@@ -353,20 +357,20 @@ func unmarshalTargetFile(target string) (*targetFile, error) {
 	return &file, nil
 }
 
-func checkPathReadable(pathID int, path string, info os.FileInfo, list *[]*sourceFile,
+func checkPathReadable(fsys FileSystem, pathID int, path string, info os.FileInfo, list *[]*sourceFile,
 	relPath []string, visitedDir map[string]bool) error {
 	perm := uint32(info.Mode().Perm())
 	if !info.IsDir() {
 		if !info.Mode().IsRegular() {
 			return simpleTrzszError("Not a regular file: %s", path)
 		}
-		if syscallAccessRok(path) != nil {
+		if access, ok := fsys.(FileSystemAccess); ok && access.CheckReadable(path) != nil {
 			return simpleTrzszError("No permission to read: %s", path)
 		}
 		*list = append(*list, &sourceFile{PathID: pathID, AbsPath: path, RelPath: relPath, Size: info.Size(), Perm: &perm})
 		return nil
 	}
-	realPath, err := filepath.EvalSymlinks(path)
+	realPath, err := fsys.EvalSymlinks(path)
 	if err != nil {
 		return err
 	}
@@ -375,7 +379,7 @@ func checkPathReadable(pathID int, path string, info os.FileInfo, list *[]*sourc
 	}
 	visitedDir[realPath] = true
 	*list = append(*list, &sourceFile{PathID: pathID, AbsPath: path, RelPath: relPath, IsDir: true, Perm: &perm})
-	fileObj, err := os.Open(path)
+	fileObj, err := fsys.Open(path)
 	if err != nil {
 		return simpleTrzszError("Open [%s] error: %v", path, err)
 	}
@@ -385,28 +389,28 @@ func checkPathReadable(pathID int, path string, info os.FileInfo, list *[]*sourc
 	}
 	for _, file := range files {
 		p := filepath.Join(path, file.Name())
-		info, err := os.Stat(p)
+		info, err := fsys.Stat(p)
 		if err != nil {
 			return simpleTrzszError("Stat [%s] error: %v", p, err)
 		}
 		r := make([]string, len(relPath))
 		copy(r, relPath)
 		r = append(r, file.Name())
-		if err := checkPathReadable(pathID, p, info, list, r, visitedDir); err != nil {
+		if err := checkPathReadable(fsys, pathID, p, info, list, r, visitedDir); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkPathsReadable(paths []string, directory bool) ([]*sourceFile, error) {
+func checkPathsReadable(fsys FileSystem, paths []string, directory bool) ([]*sourceFile, error) {
 	var list []*sourceFile
 	for i, p := range paths {
 		path, err := filepath.Abs(p)
 		if err != nil {
 			return nil, err
 		}
-		info, err := os.Stat(path)
+		info, err := fsys.Stat(path)
 		if os.IsNotExist(err) {
 			return nil, simpleTrzszError("No such file: %s", path)
 		} else if err != nil {
@@ -416,7 +420,7 @@ func checkPathsReadable(paths []string, directory bool) ([]*sourceFile, error) {
 			return nil, simpleTrzszError("Is a directory: %s", path)
 		}
 		visitedDir := make(map[string]bool)
-		if err := checkPathReadable(i, path, info, &list, []string{info.Name()}, visitedDir); err != nil {
+		if err := checkPathReadable(fsys, i, path, info, &list, []string{info.Name()}, visitedDir); err != nil {
 			return nil, err
 		}
 	}
@@ -435,14 +439,14 @@ func checkDuplicateNames(sourceFiles []*sourceFile) error {
 	return nil
 }
 
-func getNewName(path, name string) (string, error) {
+func getNewName(fsys FileSystem, path, name string) (string, error) {
 	const maxNameLen = 255
 	if len(name) > maxNameLen {
 		return "", simpleTrzszError("File name too long: %s", name)
 	}
 
 	filePath := filepath.Join(path, name)
-	if _, err := os.Lstat(filePath); os.IsNotExist(err) {
+	if _, err := fsys.Lstat(filePath); os.IsNotExist(err) {
 		return name, nil
 	} else if err != nil {
 		return "", simpleTrzszError("Lstat path [%s] failed: %v", filePath, err)
@@ -451,7 +455,7 @@ func getNewName(path, name string) (string, error) {
 	for i := range 1000 {
 		newName := fmt.Sprintf("%s.%d", name, i)
 		newPath := filepath.Join(path, newName)
-		if _, err := os.Lstat(newPath); os.IsNotExist(err) {
+		if _, err := fsys.Lstat(newPath); os.IsNotExist(err) {
 			return newName, nil
 		} else if err != nil {
 			return "", simpleTrzszError("Lstat path [%s] failed: %v", newPath, err)
@@ -461,12 +465,12 @@ func getNewName(path, name string) (string, error) {
 	return "", simpleTrzszError("Fail to assign new file name to %s", name)
 }
 
-func resolveAbsoluteDir(path string) (string, error) {
+func resolveAbsoluteDir(fsys FileSystem, path string) (string, error) {
 	path = resolveHomeDir(path)
 	if !filepath.IsAbs(path) {
 		return "", fmt.Errorf("path %q is not an absolute path", path)
 	}
-	info, err := os.Stat(path)
+	info, err := fsys.Stat(path)
 	if err != nil {
 		return "", fmt.Errorf("path %q is invalid: %w", path, err)
 	}
@@ -573,13 +577,20 @@ const (
 	tmuxControlMode
 )
 
+// checkTmux probes the tmux environment using the package default runner. It is
+// used by the CLI entry points (trz / tsz / relay).
 func checkTmux() (tmuxModeType, *os.File, int32, error) {
+	return checkTmuxWith(defaultCommandRunner)
+}
+
+// checkTmuxWith probes tmux through the given CommandRunner. It is shared by
+// the CLI entry points and injected runners.
+func checkTmuxWith(runner CommandRunner) (tmuxModeType, *os.File, int32, error) {
 	if _, tmux := os.LookupEnv("TMUX"); !tmux {
 		return noTmuxMode, os.Stdout, -1, nil
 	}
 
-	cmd := exec.Command("tmux", "display-message", "-p", "#{client_tty}:#{client_control_mode}:#{pane_width}")
-	out, err := cmd.Output()
+	out, err := runner.Output("tmux", "display-message", "-p", "#{client_tty}:#{client_control_mode}:#{pane_width}")
 	if err != nil {
 		return noTmuxMode, nil, -1, fmt.Errorf("get tmux output failed: %v", err)
 	}
@@ -620,24 +631,21 @@ func checkTmux() (tmuxModeType, *os.File, int32, error) {
 		return 0, nil, -1, fmt.Errorf("open tmux tty [%s] failed: %v", tmuxTty, err)
 	}
 
-	statusInterval := getTmuxStatusInterval()
-	setTmuxStatusInterval("0")
+	statusInterval := getTmuxStatusInterval(runner)
+	setTmuxStatusInterval(runner, "0")
 	onExitFuncs = append(onExitFuncs, func() {
-		setTmuxStatusInterval(statusInterval)
+		setTmuxStatusInterval(runner, statusInterval)
 	})
 
 	return tmuxNormalMode, tmuxStdout, int32(tmuxPaneWidth), nil
 }
 
-func tmuxRefreshClient() {
-	cmd := exec.Command("tmux", "refresh-client")
-	cmd.Stdout = os.Stdout
-	_ = cmd.Run()
+func tmuxRefreshClient(runner CommandRunner) {
+	_ = runner.Run("tmux", "refresh-client")
 }
 
-func getTmuxStatusInterval() string {
-	cmd := exec.Command("tmux", "display-message", "-p", "#{status-interval}")
-	out, err := cmd.Output()
+func getTmuxStatusInterval(runner CommandRunner) string {
+	out, err := runner.Output("tmux", "display-message", "-p", "#{status-interval}")
 	output := strings.TrimSpace(string(out))
 	if err != nil || output == "" {
 		return "15" // The default is 15 seconds
@@ -645,18 +653,21 @@ func getTmuxStatusInterval() string {
 	return output
 }
 
-func setTmuxStatusInterval(interval string) {
+func setTmuxStatusInterval(runner CommandRunner, interval string) {
 	if interval == "" {
 		interval = "15" // The default is 15 seconds
 	}
-	cmd := exec.Command("tmux", "setw", "status-interval", interval)
-	_ = cmd.Run()
+	_ = runner.Run("tmux", "setw", "status-interval", interval)
 }
 
+// getTerminalColumns queries the terminal size through the package default
+// runner. It is used by the CLI entry points.
 func getTerminalColumns() int {
-	cmd := exec.Command("stty", "size")
-	cmd.Stdin = os.Stdin
-	out, err := cmd.Output()
+	return getTerminalColumnsWith(defaultCommandRunner)
+}
+
+func getTerminalColumnsWith(runner CommandRunner) int {
+	out, err := runner.Output("stty", "size")
 	if err != nil {
 		return 0
 	}
@@ -794,6 +805,45 @@ func newTrzszDetector(relay, tmux bool) *trzszDetector {
 	return &trzszDetector{relay, tmux, make(map[string]int)}
 }
 
+const trzszTriggerMarker = "::TRZSZ:TRANSFER:"
+
+// trzszTriggerBuffer retains an incomplete trigger line between host reads.
+// Ordinary output can pass through without waiting for a newline.
+type trzszTriggerBuffer struct {
+	pending []byte
+}
+
+// push includes any leading colons already delivered to the terminal so the
+// detector can recognize a split marker. The caller strips those bytes after
+// detection, since rewriting the marker leaves its colons intact.
+func (b *trzszTriggerBuffer) push(data []byte) (output []byte, alreadyWritten int) {
+	alreadyWritten = b.written()
+	if len(b.pending) > 0 {
+		data = append(b.pending, data...)
+		b.pending = nil
+	}
+
+	const maxTriggerSize = 128
+	lineStart := bytes.LastIndexByte(data, '\n') + 1
+	line := data[lineStart:]
+	marker := []byte(trzszTriggerMarker)
+	if index := bytes.LastIndex(line, marker); index >= 0 && len(line)-index <= maxTriggerSize {
+		b.pending = bytes.Clone(line[index:])
+		return data[:lineStart+index+b.written()], alreadyWritten
+	}
+	for size := min(len(line), len(marker)-1); size > 0; size-- {
+		if bytes.HasSuffix(line, marker[:size]) {
+			b.pending = bytes.Clone(line[len(line)-size:])
+			return data[:len(data)-size+b.written()], alreadyWritten
+		}
+	}
+	return data, alreadyWritten
+}
+
+func (b *trzszTriggerBuffer) written() int {
+	return min(len(b.pending), 2)
+}
+
 var trzszRegexp = regexp.MustCompile(`::TRZSZ:TRANSFER:([SRDF]):(\d+\.\d+\.\d+)(:\d+)?(:\d+)?`)
 var uniqueIDRegexp = regexp.MustCompile(`::TRZSZ:TRANSFER:[SRDF]:\d+\.\d+\.\d+:(\d{13}\d*)`)
 var tmuxControlModeRegexp = regexp.MustCompile(`((%output( %\d+ ))|(%extended-output( %\d+ )\d+ .*: )).*::TRZSZ:TRANSFER:`)
@@ -854,14 +904,14 @@ func (detector *trzszDetector) detectTrzsz(output []byte, supportTmuxCC bool) ([
 	if len(output) < 24 {
 		return output, nil
 	}
-	idx := bytes.LastIndex(output, []byte("::TRZSZ:TRANSFER:"))
+	idx := bytes.LastIndex(output, []byte(trzszTriggerMarker))
 	if idx < 0 {
 		return output, nil
 	}
 
 	if detector.relay && detector.tmux {
 		output = detector.rewriteTrzszTrigger(output)
-		idx = bytes.LastIndex(output, []byte("::TRZSZ:TRANSFER:"))
+		idx = bytes.LastIndex(output, []byte(trzszTriggerMarker))
 	}
 
 	subOutput := output[idx:]
@@ -936,13 +986,21 @@ func (detector *trzszDetector) detectTrzsz(output []byte, supportTmuxCC bool) ([
 	}
 }
 
+type traceLogFileEntry struct {
+	file File
+}
+
 type traceLogger struct {
-	traceLogFile atomic.Pointer[os.File]
+	fs           FileSystem
+	traceLogFile atomic.Pointer[traceLogFileEntry]
 	traceLogChan atomic.Pointer[chan []byte]
 }
 
-func newTraceLogger() *traceLogger {
-	return &traceLogger{}
+func newTraceLogger(fs FileSystem) *traceLogger {
+	if fs == nil {
+		fs = osFileSystem{}
+	}
+	return &traceLogger{fs: fs}
 }
 
 /**
@@ -957,7 +1015,8 @@ func newTraceLogger() *traceLogger {
  * └────────────────────┴───────────────────────────────────────────┴────────────────────────────────────────────┘
  */
 func (logger *traceLogger) writeTraceLog(buf []byte, typ string) []byte {
-	if ch, file := logger.traceLogChan.Load(), logger.traceLogFile.Load(); ch != nil && file != nil {
+	if ch, entry := logger.traceLogChan.Load(), logger.traceLogFile.Load(); ch != nil && entry != nil && entry.file != nil {
+		file := entry.file
 		if typ == "svrout" && bytes.Contains(buf, []byte("<DISABLE_TRZSZ_TRACE_LOG>")) {
 			msg := fmt.Sprintf("Closed trace log at %s", file.Name())
 			close(*ch)
@@ -970,7 +1029,7 @@ func (logger *traceLogger) writeTraceLog(buf []byte, typ string) []byte {
 	}
 	if typ == "svrout" && bytes.Contains(buf, []byte("<ENABLE_TRZSZ_TRACE_LOG>")) {
 		var msg string
-		file, err := os.CreateTemp("", "trzsz_*.log")
+		file, err := logger.fs.CreateTemp("", "trzsz_*.log")
 		if err != nil {
 			msg = fmt.Sprintf("Create log file error: %v", err)
 		} else {
@@ -978,7 +1037,7 @@ func (logger *traceLogger) writeTraceLog(buf []byte, typ string) []byte {
 		}
 		ch := make(chan []byte, 10000)
 		logger.traceLogChan.Store(&ch)
-		logger.traceLogFile.Store(file)
+		logger.traceLogFile.Store(&traceLogFileEntry{file: file})
 		go func() {
 			for {
 				select {
@@ -1000,7 +1059,7 @@ func (logger *traceLogger) writeTraceLog(buf []byte, typ string) []byte {
 
 const compressedBlockSize = 128 << 10
 
-func isCompressedFileContent(file *os.File, pos int64) (bool, error) {
+func isCompressedFileContent(file File, pos int64) (bool, error) {
 	if _, err := file.Seek(pos, io.SeekStart); err != nil {
 		return false, err
 	}

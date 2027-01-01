@@ -13,6 +13,8 @@ _有关 `trzsz ( trz / tsz )` 更详细的文档，请查看 [https://trzsz.gith
 
 ## 安装方法
 
+浏览器和 Node.js 的接入方式见 [WebAssembly 宿主接口](wasm/README.md)，完整的文件上传和下载流程见 [Node.js 示例](examples/node-wasm/README.md)。
+
 - Ubuntu 可用 apt 安装
 
   <details><summary><code>sudo apt install trzsz</code></summary>

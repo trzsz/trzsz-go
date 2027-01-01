@@ -27,13 +27,10 @@ package trzsz
 import (
 	"bytes"
 	"fmt"
-	"os"
-	"os/exec"
 	"path"
 	"slices"
 	"strings"
 
-	"github.com/atotto/clipboard"
 	"github.com/google/shlex"
 )
 
@@ -45,7 +42,7 @@ type dragFilesInfo struct {
 	tmuxBlocks int
 }
 
-func detectDragFiles(buf []byte) (dragInfo dragFilesInfo) {
+func detectDragFiles(fsys FileSystem, clipboard Clipboard, runner CommandRunner, buf []byte) (dragInfo dragFilesInfo) {
 	if len(buf) < 2 { // fast return for keystrokes
 		return
 	}
@@ -53,7 +50,7 @@ func detectDragFiles(buf []byte) (dragInfo dragFilesInfo) {
 	realInput, rawInput := buf, buf
 	defer func() {
 		if dragInfo.files != nil || dragInfo.prefix {
-			text, _ := clipboard.ReadAll()
+			text, _ := clipboard.Read()
 			if text == string(realInput) {
 				dragInfo.files, dragInfo.prefix = nil, false
 			}
@@ -95,7 +92,7 @@ func detectDragFiles(buf []byte) (dragInfo dragFilesInfo) {
 	}
 
 	if isRunningOnWindows() {
-		detectDragFilesOnWindows(buf, &dragInfo)
+		detectDragFilesOnWindows(fsys, runner, buf, &dragInfo)
 		return
 	}
 
@@ -108,9 +105,9 @@ func detectDragFiles(buf []byte) (dragInfo dragFilesInfo) {
 			dragInfo.files = nil
 			return
 		}
-		if !detectFilePath(path, &dragInfo.files, &dragInfo.hasDir) {
+		if !detectFilePath(fsys, path, &dragInfo.files, &dragInfo.hasDir) {
 			dragInfo.files = nil
-			if !dragInfo.prefix && isDirPrefix(path) {
+			if !dragInfo.prefix && isDirPrefix(fsys, path) {
 				dragInfo.prefix = true
 			}
 			return
@@ -120,17 +117,17 @@ func detectDragFiles(buf []byte) (dragInfo dragFilesInfo) {
 	return
 }
 
-func isDirPrefix(absPath string) bool {
+func isDirPrefix(fsys FileSystem, absPath string) bool {
 	var isDir bool
 	var files []string
-	if !detectFilePath(path.Dir(absPath), &files, &isDir) {
+	if !detectFilePath(fsys, path.Dir(absPath), &files, &isDir) {
 		return false
 	}
 	return isDir
 }
 
-var detectFilePath = func(path string, dragFiles *[]string, hasDir *bool) bool {
-	fileInfo, err := os.Stat(path)
+var detectFilePath = func(fsys FileSystem, path string, dragFiles *[]string, hasDir *bool) bool {
+	fileInfo, err := fsys.Stat(path)
 	if err != nil {
 		return false
 	}
@@ -203,12 +200,12 @@ func isDriveLetter(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
-func detectDragFilesOnWindows(buf []byte, dragInfo *dragFilesInfo) {
+func detectDragFilesOnWindows(fsys FileSystem, runner CommandRunner, buf []byte, dragInfo *dragFilesInfo) {
 	length := len(buf)
 
 	if length > 1 && ((buf[0] == '\'' && buf[1] == '/') || buf[0] == '/') {
 		if cygpath := getCygpath(); cygpath != "" {
-			detectDragFilesWithCygpath(cygpath, buf, dragInfo)
+			detectDragFilesWithCygpath(fsys, runner, cygpath, buf, dragInfo)
 			return
 		}
 	}
@@ -219,20 +216,20 @@ func detectDragFilesOnWindows(buf []byte, dragInfo *dragFilesInfo) {
 
 	if (buf[0] == '\'' && buf[1] == '/' && buf[2] >= 'a' && buf[2] <= 'z' && buf[3] == '/') ||
 		(buf[0] == '/' && buf[1] >= 'a' && buf[1] <= 'z' && buf[2] == '/') {
-		detectDragFilesOnMSYS(buf, dragInfo)
+		detectDragFilesOnMSYS(fsys, buf, dragInfo)
 		return
 	}
 
 	if (length > 13 && string(buf[:11]) == "'/cygdrive/" && buf[11] >= 'a' && buf[11] <= 'z' && buf[12] == '/') ||
 		(length > 12 && string(buf[:10]) == "/cygdrive/" && buf[10] >= 'a' && buf[10] <= 'z' && buf[11] == '/') {
-		detectDragFilesOnCygwin(buf, dragInfo)
+		detectDragFilesOnCygwin(fsys, buf, dragInfo)
 		return
 	}
 
 	if buf[length-1] == '"' && isDriveLetter(buf[0]) && buf[1] == ':' && buf[2] == '\\' &&
 		bytes.IndexByte(buf[:length-1], '"') < 0 {
 		// Cmd & PowerShell may lost the first `"`, and supports one path only.
-		if detectFilePath(string(buf[:length-1]), &dragInfo.files, &dragInfo.hasDir) {
+		if detectFilePath(fsys, string(buf[:length-1]), &dragInfo.files, &dragInfo.hasDir) {
 			dragInfo.prefix = true
 			return
 		}
@@ -248,7 +245,7 @@ func detectDragFilesOnWindows(buf []byte, dragInfo *dragFilesInfo) {
 				dragInfo.files = nil
 				return
 			}
-			if !detectFilePath(path, &dragInfo.files, &dragInfo.hasDir) {
+			if !detectFilePath(fsys, path, &dragInfo.files, &dragInfo.hasDir) {
 				dragInfo.files = nil
 				return
 			}
@@ -264,7 +261,7 @@ func detectDragFilesOnWindows(buf []byte, dragInfo *dragFilesInfo) {
 			dragInfo.prefix = dragInfo.prefix || isPrefix
 			return
 		}
-		if !detectFilePath(path, &dragInfo.files, &dragInfo.hasDir) {
+		if !detectFilePath(fsys, path, &dragInfo.files, &dragInfo.hasDir) {
 			dragInfo.files = nil
 			dragInfo.prefix = dragInfo.prefix || isPrefix
 			return
@@ -299,7 +296,7 @@ func nextWinPath(buf []byte) (string, int, bool) {
 	return "", 0, false
 }
 
-func detectDragFilesOnMSYS(buf []byte, dragInfo *dragFilesInfo) {
+func detectDragFilesOnMSYS(fsys FileSystem, buf []byte, dragInfo *dragFilesInfo) {
 	paths, err := shlex.Split(string(buf))
 	if err != nil || len(paths) < 1 {
 		return
@@ -309,7 +306,7 @@ func detectDragFilesOnMSYS(buf []byte, dragInfo *dragFilesInfo) {
 			dragInfo.files = nil
 			return
 		}
-		if !detectFilePath(unixPathToWinPath(path), &dragInfo.files, &dragInfo.hasDir) {
+		if !detectFilePath(fsys, unixPathToWinPath(path), &dragInfo.files, &dragInfo.hasDir) {
 			dragInfo.files = nil
 			return
 		}
@@ -317,7 +314,7 @@ func detectDragFilesOnMSYS(buf []byte, dragInfo *dragFilesInfo) {
 	}
 }
 
-func detectDragFilesOnCygwin(buf []byte, dragInfo *dragFilesInfo) {
+func detectDragFilesOnCygwin(fsys FileSystem, buf []byte, dragInfo *dragFilesInfo) {
 	paths, err := shlex.Split(string(buf))
 	if err != nil || len(paths) < 1 {
 		return
@@ -327,7 +324,7 @@ func detectDragFilesOnCygwin(buf []byte, dragInfo *dragFilesInfo) {
 			dragInfo.files = nil
 			return
 		}
-		if !detectFilePath(unixPathToWinPath(path[9:]), &dragInfo.files, &dragInfo.hasDir) {
+		if !detectFilePath(fsys, unixPathToWinPath(path[9:]), &dragInfo.files, &dragInfo.hasDir) {
 			dragInfo.files = nil
 			return
 		}
@@ -339,19 +336,18 @@ func unixPathToWinPath(buf string) string {
 	return fmt.Sprintf("%c:%s", buf[1], strings.ReplaceAll(string(buf[2:]), "/", "\\"))
 }
 
-func detectDragFilesWithCygpath(cygpath string, buf []byte, dragInfo *dragFilesInfo) {
+func detectDragFilesWithCygpath(fsys FileSystem, runner CommandRunner, cygpath string, buf []byte, dragInfo *dragFilesInfo) {
 	paths, err := shlex.Split(string(buf))
 	if err != nil || len(paths) < 1 {
 		return
 	}
 	for _, path := range paths {
-		cmd := exec.Command(cygpath, "-w", path)
-		out, err := cmd.Output()
+		out, err := runner.Output(cygpath, "-w", path)
 		if err != nil {
 			dragInfo.files = nil
 			return
 		}
-		if !detectFilePath(strings.TrimSpace(string(out)), &dragInfo.files, &dragInfo.hasDir) {
+		if !detectFilePath(fsys, strings.TrimSpace(string(out)), &dragInfo.files, &dragInfo.hasDir) {
 			dragInfo.files = nil
 			return
 		}

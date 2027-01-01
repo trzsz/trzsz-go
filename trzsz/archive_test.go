@@ -127,7 +127,7 @@ func TestArchiveReadAndWrite(t *testing.T) {
 	createFile([]string{"sub_folder", "中文", "文件2"}, strings.Repeat("file content in 文件2.\n", 100))
 	createFile([]string{"sub_folder", "中文", "file3"}, strings.Repeat("file content in file3.\n", 100))
 
-	srcFiles, err := checkPathsReadable([]string{emptyDir, subFolder, emptyFile}, true)
+	srcFiles, err := checkPathsReadable(osFileSystem{}, []string{emptyDir, subFolder, emptyFile}, true)
 	require.Nil(err)
 	assert.Equal(7, len(srcFiles))
 
@@ -148,7 +148,7 @@ func TestArchiveReadAndWrite(t *testing.T) {
 		assert.Equal(archiveFiles[1].PathID, f.PathID)
 	}
 
-	srcFiles, err = checkPathsReadable([]string{testPath}, true)
+	srcFiles, err = checkPathsReadable(osFileSystem{}, []string{testPath}, true)
 	require.Nil(err)
 	assert.Equal(8, len(srcFiles))
 	archiveFiles = transfer.archiveSourceFiles(srcFiles)
@@ -229,7 +229,7 @@ func (w *archiveTestFileWriter) Close() error {
 	return w.closeErr
 }
 
-func (w *archiveTestFileWriter) getFile() *os.File {
+func (w *archiveTestFileWriter) getFile() File {
 	return nil
 }
 

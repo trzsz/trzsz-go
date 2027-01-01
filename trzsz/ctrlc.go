@@ -1,3 +1,5 @@
+//go:build !wasm
+
 /*
 MIT License
 
@@ -53,6 +55,36 @@ func (w *promptWriter) Write(p []byte) (int, error) {
 func (w *promptWriter) Close() error {
 	return nil
 }
+
+// nativeConfirmPrompter runs the promptui selector with the terminal IO.
+type nativeConfirmPrompter struct{}
+
+func (nativeConfirmPrompter) ConfirmStopTransfer(in io.ReadCloser, out io.WriteCloser) ConfirmDecision {
+	prompt := promptui.Select{
+		Label: "Are you sure you want to stop transferring files",
+		Items: []string{
+			"Stop and keep transferred files",
+			"Stop and delete transferred files",
+			"Continue to transfer remaining files",
+		},
+		Stdin:  in,
+		Stdout: out,
+		Templates: &promptui.SelectTemplates{
+			Help: `{{ "Use ↓ ↑ j k <tab> to navigate" | faint }}`,
+		},
+	}
+
+	idx, _, err := prompt.Run()
+	if err != nil || idx == 2 {
+		return ConfirmContinue
+	}
+	if idx == 0 {
+		return ConfirmStopKeep
+	}
+	return ConfirmStopDelete
+}
+
+var defaultConfirmPrompter ConfirmPrompter = nativeConfirmPrompter{}
 
 func (t *trzszTransfer) handleInputCtrlC() {
 	// `ctrl + c` to stop transferring files
@@ -126,28 +158,7 @@ func (t *trzszTransfer) confirmStopTransfer() {
 			_, _ = writer.Write([]byte("\r\n")) // keep the progress bar displayed
 		}
 
-		prompt := promptui.Select{
-			Label: "Are you sure you want to stop transferring files",
-			Items: []string{
-				"Stop and keep transferred files",
-				"Stop and delete transferred files",
-				"Continue to transfer remaining files",
-			},
-			Stdin:  pipeReader,
-			Stdout: writer,
-			Templates: &promptui.SelectTemplates{
-				Help: `{{ "Use ↓ ↑ j k <tab> to navigate" | faint }}`,
-			},
-		}
-
-		idx, _, err := prompt.Run()
-
-		if err != nil || idx == 2 {
-			t.resumeTransferringFiles()
-		} else if idx == 0 {
-			t.stopTransferringFiles(false)
-		} else if idx == 1 {
-			t.stopTransferringFiles(true)
-		}
+		decision := t.trzszFilter.confirmPrompter().ConfirmStopTransfer(pipeReader, writer)
+		t.applyConfirmDecision(decision)
 	}()
 }

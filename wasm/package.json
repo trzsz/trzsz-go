@@ -1,0 +1,32 @@
+{
+  "name": "trzsz-wasm",
+  "version": "0.0.1",
+  "description": "WebAssembly file transfer filter for browser WebSockets and Node.js streams",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/trzsz/trzsz-go.git",
+    "directory": "wasm"
+  },
+  "exports": {
+    "types": "./dist/index.d.ts",
+    "default": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "assets/trzsz-filter.wasm",
+    "assets/wasm_exec.js",
+    "assets/LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tests/tsconfig.json",
+    "prepack": "npm run build",
+    "test": "node --experimental-strip-types --test tests/core.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "~7.1.2"
+  }
+}
