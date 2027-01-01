@@ -145,7 +145,7 @@ func TrzMain() int {
 		fmt.Fprintf(os.Stderr, "Get absolute path of [%s] failed: %v\r\n", args.Path, err)
 		return -1
 	}
-	if err := checkPathWritable(args.Path); err != nil {
+	if err := checkPathWritable(osFileSystem{}, args.Path); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return -2
 	}

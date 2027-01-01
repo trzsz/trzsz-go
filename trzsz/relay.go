@@ -66,6 +66,7 @@ type TrzszRelay struct {
 	tunnelRelay     atomic.Pointer[tunnelRelay]
 	tunnelConnected atomic.Bool
 	closed          atomic.Bool
+	runner          CommandRunner
 }
 
 type tunnelRelay struct {
@@ -492,7 +493,7 @@ func (r *TrzszRelay) resetToStandby(status int32) {
 		r.tunnelRelay.Store(nil)
 	}
 	r.tunnelConnected.Store(false)
-	tmuxRefreshClient()
+	tmuxRefreshClient(r.runner)
 	if callback := r.tStateCallback.Load(); callback != nil {
 		go (*callback)(false)
 	}
@@ -692,7 +693,12 @@ func NewTrzszRelay(clientIn io.Reader, clientOut io.WriteCloser,
 
 	var logger *traceLogger
 	if options.DetectTraceLog {
-		logger = newTraceLogger()
+		logger = newTraceLogger(options.FS)
+	}
+
+	runner := options.Runner
+	if runner == nil {
+		runner = defaultCommandRunner
 	}
 
 	osStdinChan := make(chan []byte, 10)
@@ -718,7 +724,7 @@ func NewTrzszRelay(clientIn io.Reader, clientOut io.WriteCloser,
 	}()
 
 	bypassTmuxChan := osStdoutChan
-	tmuxMode, bypassTmuxOut, tmuxPaneWidth, _ := checkTmux()
+	tmuxMode, bypassTmuxOut, tmuxPaneWidth, _ := checkTmuxWith(runner)
 	if tmuxMode == tmuxNormalMode {
 		bypassTmuxChan = make(chan []byte, 10)
 		go func() {
@@ -745,6 +751,7 @@ func NewTrzszRelay(clientIn io.Reader, clientOut io.WriteCloser,
 		stdoutBuffer:   newTrzszBuffer(),
 		tmuxPaneWidth:  tmuxPaneWidth,
 		logger:         logger,
+		runner:         runner,
 	}
 
 	go relay.wrapInput()

@@ -128,7 +128,7 @@ func TszMain() int {
 	// cleanup on exit
 	defer cleanupOnExit()
 
-	files, err := checkPathsReadable(args.File, args.Directory)
+	files, err := checkPathsReadable(osFileSystem{}, args.File, args.Directory)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return -1

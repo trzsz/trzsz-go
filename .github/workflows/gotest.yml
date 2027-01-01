@@ -34,6 +34,66 @@ jobs:
           go-version: "1.26"
       - name: make test
         run: make test GO_TEST='go test -race'
+  go-build-wasm:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        goos: [wasip1, js]
+    steps:
+      - name: Checkout trzsz-go
+        uses: actions/checkout@v6
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26"
+      - name: Build all packages for ${{ matrix.goos }}/wasm
+        run: GOOS=${{ matrix.goos }} GOARCH=wasm go build ./...
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify WASM CLI and transfer behavior
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: wasm
+        run: |
+          set -euo pipefail
+          if [[ "$GOOS" == js ]]; then
+            runner=(env -i PATH="$PATH" "$(go env GOROOT)/lib/wasm/go_js_wasm_exec")
+          else
+            runner=(node .github/scripts/run-wasi.mjs)
+          fi
+
+          go build -o "$RUNNER_TEMP/trzsz.wasm" ./cmd/trzsz
+          "${runner[@]}" "$RUNNER_TEMP/trzsz.wasm" -h > "$RUNNER_TEMP/help.txt"
+          grep -E '^usage: trzsz ' "$RUNNER_TEMP/help.txt"
+          grep -F -- '--help' "$RUNNER_TEMP/help.txt"
+
+          go test -c -o "$RUNNER_TEMP/transfer.test.wasm" ./trzsz
+          "${runner[@]}" "$RUNNER_TEMP/transfer.test.wasm" -test.v -test.timeout=90s \
+            -test.run='^Test(DownloadSink.*|WasmTriggerAcrossReads|FilterUploadReadersEndToEnd|FilterDownloadFilesToSink|ConcurrentUploadReadersReserveOneSlot|SlowUploadHandshake|DelayedConfirmPausesTransfer)$'
+      - name: Verify WASM file round trips in Node.js
+        if: matrix.goos == 'js'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          demo="$PWD/examples/node-wasm"
+          mkdir -p "$RUNNER_TEMP/peers"
+          go build -o "$RUNNER_TEMP/peers/" ./cmd/trz ./cmd/tsz
+          export PATH="$RUNNER_TEMP/peers:$PATH"
+          npm --prefix wasm ci
+          npm --prefix wasm run typecheck
+          npm --prefix wasm test
+          archive=$(cd wasm && npm pack --silent --pack-destination "$RUNNER_TEMP")
+          cd "$demo"
+          npm install --no-save --package-lock=false "$RUNNER_TEMP/$archive"
+          npm test
+          consumer=$(mktemp -d)
+          cp "$GITHUB_WORKSPACE/.github/scripts/test-browser-wasm.mjs" "$consumer/"
+          cd "$consumer"
+          npm install --no-save --package-lock=false "$RUNNER_TEMP/$archive" vite@7 playwright@1.57.0
+          npx playwright install --with-deps chromium
+          node test-browser-wasm.mjs
   go-release-snapshot:
     runs-on: ubuntu-latest
     steps:

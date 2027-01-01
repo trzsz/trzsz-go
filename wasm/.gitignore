@@ -1,0 +1,4 @@
+/assets/
+/*.tgz
+/dist/
+/node_modules/

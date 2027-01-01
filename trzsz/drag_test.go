@@ -36,7 +36,7 @@ func addMockFile(path string, dir bool) {
 	mockFileMap[path] = dir
 }
 
-var mockDetectFilePath = func(path string, dragFiles *[]string, hasDir *bool) bool {
+var mockDetectFilePath = func(_ FileSystem, path string, dragFiles *[]string, hasDir *bool) bool {
 	if dir, ok := mockFileMap[path]; ok {
 		*hasDir = dir
 		*dragFiles = append(*dragFiles, path)
@@ -64,7 +64,7 @@ func assertHasDragFiles(t *testing.T, buf string, files []string) {
 	assert.Equal(dragFilesInfo{
 		files:  files,
 		prefix: true,
-	}, detectDragFiles([]byte(buf)))
+	}, detectDragFiles(osFileSystem{}, defaultClipboard, defaultCommandRunner, []byte(buf)))
 }
 
 func assertHasDragDirs(t *testing.T, buf string, files []string) {
@@ -74,7 +74,7 @@ func assertHasDragDirs(t *testing.T, buf string, files []string) {
 		files:  files,
 		hasDir: true,
 		prefix: true,
-	}, detectDragFiles([]byte(buf)))
+	}, detectDragFiles(osFileSystem{}, defaultClipboard, defaultCommandRunner, []byte(buf)))
 }
 
 func assertNoDragFiles(t *testing.T, buf string, prefix bool) {
@@ -82,7 +82,7 @@ func assertNoDragFiles(t *testing.T, buf string, prefix bool) {
 	assert := assert.New(t)
 	assert.Equal(dragFilesInfo{
 		prefix: prefix,
-	}, detectDragFiles([]byte(buf)))
+	}, detectDragFiles(osFileSystem{}, defaultClipboard, defaultCommandRunner, []byte(buf)))
 }
 
 func assertDragFilesPrefix(t *testing.T, buf string) {
@@ -90,7 +90,7 @@ func assertDragFilesPrefix(t *testing.T, buf string) {
 	assert := assert.New(t)
 	assert.Equal(dragFilesInfo{
 		prefix: true,
-	}, detectDragFiles([]byte(buf)))
+	}, detectDragFiles(osFileSystem{}, defaultClipboard, defaultCommandRunner, []byte(buf)))
 }
 
 func assertTmuxDragFiles(t *testing.T, buf string, files []string, id string, count int) {
@@ -101,7 +101,7 @@ func assertTmuxDragFiles(t *testing.T, buf string, files []string, id string, co
 		prefix:     true,
 		tmuxPaneID: id,
 		tmuxBlocks: count,
-	}, detectDragFiles([]byte(buf)))
+	}, detectDragFiles(osFileSystem{}, defaultClipboard, defaultCommandRunner, []byte(buf)))
 }
 
 func TestDetectDragFilesOnLinux(t *testing.T) {

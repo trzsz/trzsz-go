@@ -997,12 +997,14 @@ func (t *trzszTransfer) pipelineDecodeData(ctx *pipelineContext, recvDataChan <-
 }
 
 func (t *trzszTransfer) pipelineSaveData(ctx *pipelineContext, file fileWriter, size int64,
-	fileDataChan <-chan []byte, ackImmediatelyChan chan<- struct{}, showProgress bool) <-chan int64 {
+	fileDataChan <-chan []byte, ackImmediatelyChan chan<- struct{}, showProgress bool) (<-chan int64, <-chan struct{}) {
+	done := make(chan struct{})
 	var progressChan chan int64
 	if showProgress {
 		progressChan = make(chan int64, 100)
 	}
 	go func() {
+		defer close(done)
 		defer close(ackImmediatelyChan)
 		if showProgress {
 			defer close(progressChan)
@@ -1035,12 +1037,10 @@ func (t *trzszTransfer) pipelineSaveData(ctx *pipelineContext, file fileWriter, 
 		}
 		ackImmediatelyChan <- struct{}{}
 	}()
-	return progressChan
+	return progressChan, done
 }
 
 func (t *trzszTransfer) recvFileDataV2(file fileWriter, size int64, progress progressCallback) ([]byte, error) {
-	defer func() { _ = file.Close() }()
-
 	compress, err := t.recvCompressFlag(size)
 	if err != nil {
 		return nil, err
@@ -1049,7 +1049,6 @@ func (t *trzszTransfer) recvFileDataV2(file fileWriter, size int64, progress pro
 	c, cancel := context.WithCancelCause(context.Background())
 	ctx := &pipelineContext{c, cancel, make(chan struct{}, 1)}
 	defer ctx.cancel(nil)
-	defer close(ctx.succ)
 
 	ackChan, recvDataChan := t.pipelineRecvData(ctx)
 
@@ -1060,7 +1059,7 @@ func (t *trzszTransfer) recvFileDataV2(file fileWriter, size int64, progress pro
 	md5DigestChan := t.pipelineCalculateMD5(ctx, md5SourceChan)
 
 	showProgress := progress != nil
-	progressChan := t.pipelineSaveData(ctx, file, size, fileDataChan, ackImmediatelyChan, showProgress)
+	progressChan, saved := t.pipelineSaveData(ctx, file, size, fileDataChan, ackImmediatelyChan, showProgress)
 
 	if showProgress {
 		wg := t.pipelineShowProgress(ctx, progress, progressChan)
@@ -1069,8 +1068,12 @@ func (t *trzszTransfer) recvFileDataV2(file fileWriter, size int64, progress pro
 
 	select {
 	case <-ctx.succ:
-		return <-md5DigestChan, nil
 	case <-ctx.Done():
-		return nil, context.Cause(ctx)
 	}
+	// A final ACK or cancellation can arrive while the sink is still writing.
+	<-saved
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	return <-md5DigestChan, nil
 }

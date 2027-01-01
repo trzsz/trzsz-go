@@ -27,21 +27,21 @@ package trzsz
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/atotto/clipboard"
 	"github.com/google/shlex"
-	"github.com/ncruces/zenity"
 )
 
 // TrzszOptions specify the options to create a TrzszFilter.
@@ -58,6 +58,72 @@ type TrzszOptions struct {
 	EnableZmodem bool
 	// EnableOSC52 enable OSC52 clipboard feature.
 	EnableOSC52 bool
+	// FS is the filesystem used for reading uploaded files, writing received
+	// files and resolving paths. When nil, the operating system filesystem is
+	// used, preserving the native CLI behavior. WASM / browser hosts can
+	// inject a custom implementation (see FileSystem).
+	FS FileSystem
+	// Dialog provides the file choosers used by the download/upload flows.
+	// When nil, the native zenity dialog is used on desktop targets and the
+	// dialog is reported as cancelled on wasm targets.
+	Dialog FileDialog
+	// ChooseUploadFiles supplies in-memory files for a peer-requested upload.
+	// An empty selection cancels. Queued uploads take precedence.
+	ChooseUploadFiles func(directory bool) ([]UploadFile, error)
+	// Clipboard provides clipboard access (OSC52 write-back and drag detection
+	// de-duplication). When nil, the native clipboard is used on desktop
+	// targets and access is a no-op on wasm targets.
+	Clipboard Clipboard
+	// Runner executes external commands (tmux / stty / cygpath). When nil,
+	// os/exec is used on desktop targets; wasm targets return an unsupported
+	// error. CLI entry points (trz / tsz / relay) keep using the package
+	// default runner.
+	Runner CommandRunner
+	// Confirm handles the Ctrl-C stop-transfer prompt (protocol >= 1.1.3).
+	// When nil, the native promptui selector is used on desktop targets; wasm
+	// targets stop the transfer directly.
+	Confirm ConfirmPrompter
+}
+
+// UploadFile describes a host-supplied in-memory file or directory to upload.
+//
+// For a regular file, Reader must provide exactly Size bytes; when Reader is
+// also an io.Seeker (e.g. *bytes.Reader), the v3 prefix-hash resume protocol
+// works against an existing remote file. IsDir creates an empty directory
+// entry on the server (Reader and Size are ignored for directories).
+type UploadFile struct {
+	Name   string
+	Reader io.Reader
+	Size   int64
+	IsDir  bool
+}
+
+// DownloadSink receives downloaded file bytes instead of the local filesystem.
+//
+// CreateFile is called for every file the server sends, before its bytes
+// arrive. name is the validated relative path (it may contain "/" for files
+// inside uploaded directories), and size is the size advertised in the file
+// metadata (zero when unknown). The returned io.WriteCloser receives the file
+// bytes in protocol order; Close releases the writer (also on error). Hosts
+// that publish data on Close can implement Abort() error on the writer to
+// discard an unfinished file instead. Stop-and-keep calls ClosePartial() error
+// on individual writers that implement it, falling back to Close. Archive
+// member writers stay open until the archive is verified and are aborted on
+// failure when they support Abort.
+// A new writer is created for each file; the host chooses the storage for
+// that file. Directory entries are not passed to the sink; hosts can infer
+// directories from the names of nested files.
+type DownloadSink interface {
+	CreateFile(name string, size int64) (io.WriteCloser, error)
+}
+
+// DownloadSinkDeleter lets a sink remove outputs created by this transfer,
+// including partial files. RemoveFile uses the same name passed to CreateFile
+// and should succeed if the output was already discarded.
+// Without this capability, stop-and-delete reports that outputs were retained.
+type DownloadSinkDeleter interface {
+	DownloadSink
+	RemoveFile(name string) error
 }
 
 // TrzszFilter is a filter that supports trzsz ( trz / tsz ).
@@ -71,7 +137,8 @@ type TrzszFilter struct {
 	zmodem                atomic.Pointer[zmodemTransfer]
 	progress              atomic.Pointer[textProgressBar]
 	trigger               *trzszTrigger
-	dragFiles             atomic.Pointer[[]string]
+	pendingUpload         atomic.Pointer[uploadRequest]
+	uploadCommandMu       sync.Mutex
 	dragInputBuffer       *bytes.Buffer
 	dragBufferMutex       sync.Mutex
 	interrupting          atomic.Bool
@@ -93,6 +160,13 @@ type TrzszFilter struct {
 	hidingCursor          bool
 	closed                atomic.Bool
 	zmodemAutoRename      atomic.Pointer[bool]
+	downloadSink          atomic.Pointer[downloadSinkHolder]
+}
+
+// downloadSinkHolder wraps the DownloadSink interface because atomic.Pointer
+// cannot be instantiated with an interface type parameter.
+type downloadSinkHolder struct {
+	sink DownloadSink
 }
 
 // NewTrzszFilter create a TrzszFilter to support trzsz ( trz / tsz ).
@@ -118,7 +192,7 @@ func NewTrzszFilter(clientIn io.Reader, clientOut io.WriteCloser,
 		options:   options,
 	}
 	if options.DetectTraceLog {
-		filter.logger = newTraceLogger()
+		filter.logger = newTraceLogger(filter.fileSystem())
 	}
 	go filter.wrapInput()
 	go filter.wrapOutput()
@@ -138,8 +212,15 @@ func (filter *TrzszFilter) IsTransferringFiles() bool {
 	return filter.transfer.Load() != nil
 }
 
-// StopTransferringFiles tell trzsz to stop if it is transferring files.
+// IsUploadingFiles reports whether the active transfer sends files to the peer.
+func (filter *TrzszFilter) IsUploadingFiles() bool {
+	transfer := filter.transfer.Load()
+	return transfer != nil && transfer.uploading
+}
+
+// StopTransferringFiles cancels a pending upload and stops an active transfer.
 func (filter *TrzszFilter) StopTransferringFiles(stopAndDelete bool) {
+	filter.pendingUpload.Swap(nil).finish(errStopped)
 	if transfer := filter.transfer.Load(); transfer != nil {
 		transfer.stopTransferringFiles(stopAndDelete)
 	}
@@ -150,27 +231,21 @@ func (filter *TrzszFilter) StopTransferringFiles(stopAndDelete bool) {
 // Returns nil means added to the upload queue, not mean that the upload is successful.
 // Returns error if an error occurs before adding to the upload queue.
 func (filter *TrzszFilter) UploadFiles(filePaths []string) error {
+	fsys := filter.fileSystem()
 	hasDir := false
 	for _, path := range filePaths {
-		info, err := os.Stat(path)
+		info, err := fsys.Stat(path)
 		if err != nil {
 			return err
 		}
-		if _, err := checkPathsReadable([]string{path}, info.IsDir()); err != nil {
+		if _, err := checkPathsReadable(fsys, []string{path}, info.IsDir()); err != nil {
 			return err
 		}
 		if info.IsDir() {
 			hasDir = true
 		}
 	}
-	if filter.IsTransferringFiles() {
-		return simpleTrzszError("Is transferring files now")
-	}
-	if filter.dragFiles.Load() != nil {
-		return simpleTrzszError("Is dragging files to upload")
-	}
-	go filter.uploadDragFiles(&dragFilesInfo{files: filePaths, hasDir: hasDir})
-	return nil
+	return filter.queueUpload(&uploadRequest{files: filePaths, hasDir: hasDir})
 }
 
 // OneTimeUpload upload one time while the server is already running trz / rz.
@@ -178,12 +253,13 @@ func (filter *TrzszFilter) OneTimeUpload(filePaths []string) (<-chan error, erro
 	if len(filePaths) == 0 {
 		return nil, fmt.Errorf("nothing to upload")
 	}
+	fsys := filter.fileSystem()
 	for _, path := range filePaths {
-		info, err := os.Stat(path)
+		info, err := fsys.Stat(path)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := checkPathsReadable([]string{path}, info.IsDir()); err != nil {
+		if _, err := checkPathsReadable(fsys, []string{path}, info.IsDir()); err != nil {
 			return nil, err
 		}
 	}
@@ -199,6 +275,98 @@ func (filter *TrzszFilter) OneTimeUpload(filePaths []string) (<-chan error, erro
 	return filter.oneTimeUploadResult, nil
 }
 
+// UploadReader queues a single in-memory file for upload, analogous to
+// UploadFiles but without requiring a filesystem path. Returns nil means the
+// file was added to the upload queue, not that the upload succeeded.
+func (filter *TrzszFilter) UploadReader(name string, r io.Reader, size int64) error {
+	return filter.UploadReaders([]UploadFile{{Name: name, Reader: r, Size: size}})
+}
+
+// UploadReaders queues one or more host-supplied files/directories for
+// upload, analogous to UploadFiles but reading bytes from memory instead of
+// the filesystem. The same trigger flow is used: the trz upload command is
+// sent to the server, and the queued sources are consumed when the server
+// starts the transfer. UploadFiles and UploadReaders must not run at the
+// same time; calling while a transfer is active or an upload is queued returns
+// an error.
+func (filter *TrzszFilter) UploadReaders(files []UploadFile) error {
+	info, err := prepareUploadReaders(files)
+	if err != nil {
+		return err
+	}
+	return filter.queueUpload(info)
+}
+
+// UploadReadersWithResult queues one transfer and reports its final error,
+// including cancellation before the peer starts the transfer.
+func (filter *TrzszFilter) UploadReadersWithResult(files []UploadFile) (<-chan error, error) {
+	info, err := prepareUploadReaders(files)
+	if err != nil {
+		return nil, err
+	}
+	info.result = make(chan error, 1)
+	if err := filter.queueUpload(info); err != nil {
+		return nil, err
+	}
+	return info.result, nil
+}
+
+func prepareUploadReaders(files []UploadFile) (*uploadRequest, error) {
+	if len(files) == 0 {
+		return nil, fmt.Errorf("nothing to upload")
+	}
+
+	sources := make([]*sourceFile, 0, len(files))
+	hasDir := false
+	for i, file := range files {
+		if err := validatePathComponent(file.Name); err != nil {
+			return nil, err
+		}
+		if file.IsDir {
+			hasDir = true
+		} else {
+			if file.Reader == nil {
+				return nil, simpleTrzszError("Upload file [%s] has no reader", file.Name)
+			}
+			if file.Size < 0 {
+				return nil, simpleTrzszError("Upload file [%s] has invalid size %d", file.Name, file.Size)
+			}
+		}
+		sources = append(sources, &sourceFile{
+			PathID:  i,
+			RelPath: []string{file.Name},
+			IsDir:   file.IsDir,
+			Size:    file.Size,
+			stream:  file.Reader,
+		})
+	}
+
+	if err := checkDuplicateNames(sources); err != nil {
+		return nil, err
+	}
+
+	return &uploadRequest{hasDir: hasDir, sources: sources}, nil
+}
+
+// SetDownloadSink routes downloaded file bytes to sink instead of writing
+// them to the filesystem. Pass nil to restore the default filesystem
+// behavior. The sink is snapshotted when a download transfer starts, so it
+// must be set before the server triggers tsz.
+func (filter *TrzszFilter) SetDownloadSink(sink DownloadSink) {
+	if sink == nil {
+		filter.downloadSink.Store(nil)
+		return
+	}
+	filter.downloadSink.Store(&downloadSinkHolder{sink: sink})
+}
+
+func (filter *TrzszFilter) getDownloadSink() DownloadSink {
+	if holder := filter.downloadSink.Load(); holder != nil {
+		return holder.sink
+	}
+	return nil
+}
+
 // ResetTerminal reset the terminal settings.
 func (filter *TrzszFilter) ResetTerminal() {
 	if filter.hidingCursor {
@@ -210,8 +378,9 @@ func (filter *TrzszFilter) ResetTerminal() {
 // SetAllowedAutoUploadDirs sets the directories allowed for auto upload.
 func (filter *TrzszFilter) SetAllowedAutoUploadDirs(dirs string) error {
 	var candidateDirs []string
+	fsys := filter.fileSystem()
 	if dirs != "" {
-		if info, err := os.Stat(dirs); err == nil && info.IsDir() {
+		if info, err := fsys.Stat(dirs); err == nil && info.IsDir() {
 			candidateDirs = []string{dirs}
 		} else {
 			paths, err := shlex.Split(dirs)
@@ -224,7 +393,7 @@ func (filter *TrzszFilter) SetAllowedAutoUploadDirs(dirs string) error {
 
 	var allowedDirs []string
 	for _, path := range candidateDirs {
-		dir, err := resolveAbsoluteDir(path)
+		dir, err := resolveAbsoluteDir(fsys, path)
 		if err != nil {
 			return err
 		}
@@ -241,7 +410,7 @@ func (filter *TrzszFilter) SetDefaultUploadPath(path string) error {
 		filter.defaultUploadPath.Store(&path)
 		return nil
 	}
-	dir, err := resolveAbsoluteDir(path)
+	dir, err := resolveAbsoluteDir(filter.fileSystem(), path)
 	if err != nil {
 		return err
 	}
@@ -258,7 +427,7 @@ func (filter *TrzszFilter) SetDefaultDownloadPath(path string) error {
 		filter.defaultDownloadPath.Store(&path)
 		return nil
 	}
-	dir, err := resolveAbsoluteDir(path)
+	dir, err := resolveAbsoluteDir(filter.fileSystem(), path)
 	if err != nil {
 		return err
 	}
@@ -321,6 +490,7 @@ func (filter *TrzszFilter) SetZmodemAutoRename(autoRename bool) {
 // Close to let the filter gracefully exit.
 func (filter *TrzszFilter) Close() {
 	filter.closed.Store(true)
+	filter.pendingUpload.Swap(nil).finish(io.ErrClosedPipe)
 }
 
 func (filter *TrzszFilter) readTrzszConfig() {
@@ -329,7 +499,7 @@ func (filter *TrzszFilter) readTrzszConfig() {
 		return
 	}
 	path := filepath.Join(home, ".trzsz.conf")
-	file, err := os.Open(path)
+	file, err := filter.fileSystem().Open(path)
 	if err != nil {
 		return
 	}
@@ -383,36 +553,6 @@ func (filter *TrzszFilter) readTrzszConfig() {
 	}
 }
 
-var errUserCanceled = fmt.Errorf("Cancelled")
-
-var parentWindowID = getParentWindowID()
-
-func zenityExecutable() bool {
-	_, e := exec.LookPath("zenity")
-	return e == nil
-}
-
-func zenityErrorWithTips(err error) error {
-	if err == zenity.ErrCanceled {
-		return errUserCanceled
-	}
-	if isRunningOnMacOS() || isRunningOnWindows() || zenityExecutable() {
-		return fmt.Errorf("open file dialog failed: %v", err)
-	}
-	tips := "'zenity' needs to be installed on your local Linux desktop."
-	if os.Getenv("WSL_DISTRO_NAME") == "" {
-		return simpleTrzszError("%s", tips)
-	}
-	name := ""
-	if len(os.Args) > 0 {
-		name = filepath.Base(os.Args[0])
-	}
-	if !strings.HasSuffix(name, ".exe") {
-		name += ".exe"
-	}
-	return simpleTrzszError("%s Or use the Windows version '%s' in WSL.", tips, name)
-}
-
 func (filter *TrzszFilter) chooseDownloadPath() (string, error) {
 	savePath := ""
 	if path := filter.defaultDownloadPath.Load(); path != nil {
@@ -422,22 +562,7 @@ func (filter *TrzszFilter) chooseDownloadPath() (string, error) {
 		time.Sleep(50 * time.Millisecond) // wait for all output to show
 		return savePath, nil
 	}
-	options := []zenity.Option{
-		zenity.Title("Choose a folder to save file(s)"),
-		zenity.Directory(),
-		zenity.ShowHidden(),
-	}
-	if isRunningOnMacOS() || isRunningOnWindows() {
-		options = append(options, zenity.Attach(parentWindowID))
-	}
-	path, err := zenity.SelectFile(options...)
-	if err != nil {
-		return "", zenityErrorWithTips(err)
-	}
-	if len(path) == 0 {
-		return "", errUserCanceled
-	}
-	return path, nil
+	return filter.fileDialog().ChooseDownloadPath()
 }
 
 func (filter *TrzszFilter) chooseUploadPaths(directory bool) ([]string, error) {
@@ -446,34 +571,10 @@ func (filter *TrzszFilter) chooseUploadPaths(directory bool) ([]string, error) {
 		filter.oneTimeUploadFiles = nil
 		return files, nil
 	}
-	if files := filter.dragFiles.Swap(nil); files != nil {
-		return *files, nil
+	if pending := filter.pendingUpload.Load(); pending != nil && len(pending.sources) == 0 && filter.pendingUpload.CompareAndSwap(pending, nil) {
+		return pending.files, nil
 	}
-	options := []zenity.Option{
-		zenity.Title("Choose some files to send"),
-		zenity.ShowHidden(),
-	}
-	defaultPath := ""
-	if path := filter.defaultUploadPath.Load(); path != nil {
-		defaultPath = *path
-	}
-	if defaultPath != "" {
-		options = append(options, zenity.Filename(defaultPath))
-	}
-	if directory {
-		options = append(options, zenity.Directory())
-	}
-	if isRunningOnMacOS() || isRunningOnWindows() {
-		options = append(options, zenity.Attach(parentWindowID))
-	}
-	files, err := zenity.SelectFileMultiple(options...)
-	if err != nil {
-		return nil, zenityErrorWithTips(err)
-	}
-	if len(files) == 0 {
-		return nil, errUserCanceled
-	}
-	return files, nil
+	return filter.fileDialog().ChooseUploadPaths(directory)
 }
 
 func (filter *TrzszFilter) createProgressBar(quiet bool, tmuxPaneColumns int32) {
@@ -497,15 +598,19 @@ func (filter *TrzszFilter) resetProgressBar() {
 }
 
 func (filter *TrzszFilter) downloadFiles(transfer *trzszTransfer) error {
-	path, err := filter.chooseDownloadPath()
-	if err == errUserCanceled {
-		return transfer.sendAction(false, filter.trigger.version, filter.trigger.winServer)
-	}
-	if err != nil {
-		return err
-	}
-	if err := checkPathWritable(path); err != nil {
-		return err
+	var path string
+	if transfer.downloadSink == nil {
+		var err error
+		path, err = filter.chooseDownloadPath()
+		if errors.Is(err, context.Canceled) {
+			return transfer.sendAction(false, filter.trigger.version, filter.trigger.winServer)
+		}
+		if err != nil {
+			return err
+		}
+		if err := checkPathWritable(filter.fileSystem(), path); err != nil {
+			return err
+		}
 	}
 
 	if err := transfer.sendAction(true, filter.trigger.version, filter.trigger.winServer); err != nil {
@@ -530,16 +635,36 @@ func (filter *TrzszFilter) downloadFiles(transfer *trzszTransfer) error {
 func (filter *TrzszFilter) uploadFiles(transfer *trzszTransfer, directory bool, filesSpecified bool) error {
 	var files []*sourceFile
 	if !filesSpecified {
-		paths, err := filter.chooseUploadPaths(directory)
-		if err == errUserCanceled {
-			return transfer.sendAction(false, filter.trigger.version, filter.trigger.winServer)
-		}
-		if err != nil {
-			return err
-		}
-		files, err = checkPathsReadable(paths, directory)
-		if err != nil {
-			return err
+		if pending := filter.pendingUpload.Load(); pending != nil && len(pending.sources) > 0 && filter.pendingUpload.CompareAndSwap(pending, nil) {
+			// Host-supplied byte-stream uploads bypass the path dialog and
+			// filesystem checks; names were validated in UploadReaders.
+			files = pending.sources
+			transfer.uploadRequest = pending
+		} else if choose := filter.options.ChooseUploadFiles; choose != nil && pending == nil && len(filter.oneTimeUploadFiles) == 0 {
+			selected, err := choose(directory)
+			if err != nil {
+				return err
+			}
+			if len(selected) == 0 {
+				return transfer.sendAction(false, filter.trigger.version, filter.trigger.winServer)
+			}
+			info, err := prepareUploadReaders(selected)
+			if err != nil {
+				return err
+			}
+			files = info.sources
+		} else {
+			paths, err := filter.chooseUploadPaths(directory)
+			if errors.Is(err, context.Canceled) {
+				return transfer.sendAction(false, filter.trigger.version, filter.trigger.winServer)
+			}
+			if err != nil {
+				return err
+			}
+			files, err = checkPathsReadable(filter.fileSystem(), paths, directory)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -558,7 +683,7 @@ func (filter *TrzszFilter) uploadFiles(transfer *trzszTransfer, directory bool, 
 		if err := filter.checkAutoUploadAllowed(config.ClientFiles); err != nil {
 			return err
 		}
-		files, err = checkPathsReadable(config.ClientFiles, directory)
+		files, err = checkPathsReadable(filter.fileSystem(), config.ClientFiles, directory)
 		if err != nil {
 			return err
 		}
@@ -609,6 +734,11 @@ func (filter *TrzszFilter) checkAutoUploadAllowed(files []string) error {
 
 func (filter *TrzszFilter) handleTrzsz() {
 	transfer := newTransfer(filter.serverIn, nil)
+	transfer.fs = filter.fileSystem()
+	transfer.uploading = filter.trigger.mode != 'S'
+	if !transfer.uploading {
+		transfer.downloadSink = filter.getDownloadSink()
+	}
 	transfer.trzszFilter = filter
 	transfer.flushInTime = isWindowsEnvironment() || filter.trigger.winServer
 	if filter.trigger.tmuxPaneID != "" {
@@ -625,6 +755,8 @@ func (filter *TrzszFilter) handleTrzsz() {
 	if callback := filter.transferStateCallback.Load(); callback != nil {
 		go (*callback)(true)
 	}
+	released := make(chan struct{})
+	defer close(released)
 	defer func() {
 		if filter.transfer.CompareAndSwap(transfer, nil) {
 			if callback := filter.transferStateCallback.Load(); callback != nil {
@@ -638,15 +770,22 @@ func (filter *TrzszFilter) handleTrzsz() {
 	}
 	transfer.tunnelInitWG.Done()
 
-	done := make(chan struct{}, 1)
+	// A caller awaiting an upload may immediately queue another one. Publish
+	// its result after both the worker and foreground session have finished.
+	done := make(chan struct{})
 	go func() {
-		defer close(done)
+		var err error
 		defer func() {
-			if err := recover(); err != nil {
-				transfer.clientError(newTrzszError(fmt.Sprintf("%v", err), "panic", true))
+			if p := recover(); p != nil {
+				err = newTrzszError(fmt.Sprintf("%v", p), "panic", true)
+				transfer.clientError(err)
+			}
+			close(done)
+			if transfer.uploadRequest != nil {
+				<-released
+				transfer.uploadRequest.finish(err)
 			}
 		}()
-		var err error
 		switch filter.trigger.mode {
 		case 'S':
 			err = filter.downloadFiles(transfer)
@@ -663,7 +802,6 @@ func (filter *TrzszFilter) handleTrzsz() {
 			transfer.clientError(err)
 		}
 		transfer.cleanup()
-		done <- struct{}{}
 	}()
 
 	select {
@@ -682,27 +820,77 @@ func (filter *TrzszFilter) setOneTimeUploadResult(err error) {
 	filter.oneTimeUploadResult = nil
 }
 
-func (filter *TrzszFilter) uploadDragFiles(dragInfo *dragFilesInfo) {
-	if !filter.dragFiles.CompareAndSwap(nil, &dragInfo.files) {
+type uploadRequest struct {
+	files      []string
+	sources    []*sourceFile
+	hasDir     bool
+	tmuxPaneID string
+	tmuxBlocks int
+	result     chan error
+}
+
+func (request *uploadRequest) finish(err error) {
+	if request != nil && request.result != nil {
+		request.result <- err
+		close(request.result)
+	}
+}
+
+func (filter *TrzszFilter) queueUpload(request *uploadRequest) error {
+	if filter.IsTransferringFiles() {
+		return simpleTrzszError("Is transferring files now")
+	}
+	if !filter.pendingUpload.CompareAndSwap(nil, request) {
+		return simpleTrzszError("an upload is already queued")
+	}
+	if filter.closed.Load() {
+		filter.pendingUpload.CompareAndSwap(request, nil)
+		return simpleTrzszError("Filter is closed")
+	}
+	go filter.sendUploadCommand(request)
+	return nil
+}
+
+func (filter *TrzszFilter) sendUploadCommand(request *uploadRequest) {
+	filter.uploadCommandMu.Lock()
+	defer filter.uploadCommandMu.Unlock()
+	if filter.pendingUpload.Load() != request {
 		return
 	}
-
+	writeCommand := func(data []byte) bool {
+		if err := writeAll(filter.serverIn, data); err != nil {
+			if filter.pendingUpload.CompareAndSwap(request, nil) {
+				request.finish(err)
+				_, _ = fmt.Fprintf(filter.clientOut, "Upload command failed: %v\r\n", err)
+			}
+			return false
+		}
+		return true
+	}
 	filter.interrupting.Store(true)
-	if dragInfo.tmuxPaneID != "" {
-		if count := dragInfo.tmuxBlocks - 1; count > 0 {
+	defer filter.interrupting.Store(false)
+	if request.tmuxPaneID != "" {
+		if count := request.tmuxBlocks - 1; count > 0 {
 			now := time.Now().Unix()
 			ack := fmt.Appendf(nil, "%%begin %d 1 1\r\n%%end %d 1 1\r\n", now, now)
 			for range count {
 				_, _ = os.Stderr.Write(ack)
 			}
 		}
-		_ = writeAll(filter.serverIn, fmt.Appendf(nil, "send -t %%%s 0x3\r", dragInfo.tmuxPaneID))
+		if !writeCommand(fmt.Appendf(nil, "send -t %%%s 0x3\r", request.tmuxPaneID)) {
+			return
+		}
 		time.Sleep(300 * time.Millisecond) // sleep a bit longer to avoid iTerm2 receiving %begin/%end
 	} else {
-		_ = writeAll(filter.serverIn, []byte{0x03})
+		if !writeCommand([]byte{0x03}) {
+			return
+		}
 	}
 	time.Sleep(200 * time.Millisecond)
 	filter.interrupting.Store(false)
+	if filter.pendingUpload.Load() != request {
+		return
+	}
 
 	filter.skipUploadCommand.Store(true)
 	command := ""
@@ -712,17 +900,17 @@ func (filter *TrzszFilter) uploadDragFiles(dragInfo *dragFilesInfo) {
 	if command == "" {
 		command = "trz"
 	}
-	if dragInfo.hasDir && !filter.uploadCommandIsNotTrz.Load() {
+	if request.hasDir && !filter.uploadCommandIsNotTrz.Load() {
 		command += " -d"
 	}
 	filter.currentUploadCommand.Store(&command)
 
 	command += "\r"
 	buffer := []byte(command)
-	if dragInfo.tmuxPaneID != "" {
+	if request.tmuxPaneID != "" {
 		var buf bytes.Buffer
 		buf.WriteString("send -t %")
-		buf.WriteString(dragInfo.tmuxPaneID)
+		buf.WriteString(request.tmuxPaneID)
 		buf.WriteByte(' ')
 		buf.Write(convertToHexStrings(buffer))
 		buf.WriteByte('\r')
@@ -732,10 +920,7 @@ func (filter *TrzszFilter) uploadDragFiles(dragInfo *dragFilesInfo) {
 	if filter.logger != nil {
 		filter.logger.writeTraceLog(buffer, "upload")
 	}
-	_ = writeAll(filter.serverIn, buffer)
-
-	time.Sleep(3 * time.Second)
-	filter.dragFiles.CompareAndSwap(&dragInfo.files, nil)
+	writeCommand(buffer) // The request stays queued until consumed or cancelled.
 }
 
 func (filter *TrzszFilter) sendInput(buf []byte, detectDragFile *atomic.Bool) {
@@ -746,6 +931,10 @@ func (filter *TrzszFilter) sendInput(buf []byte, detectDragFile *atomic.Bool) {
 	if transfer := filter.transfer.Load(); transfer != nil {
 		transfer.handleClientInput(buf)
 		return
+	}
+
+	if len(buf) == 1 && buf[0] == 0x03 {
+		filter.pendingUpload.Swap(nil).finish(errStopped)
 	}
 
 	if filter.options.EnableZmodem {
@@ -766,7 +955,7 @@ func (filter *TrzszFilter) sendInput(buf []byte, detectDragFile *atomic.Bool) {
 			filter.dragInputBuffer.Write(buf)
 			return
 		}
-		if dragInfo := detectDragFiles(buf); dragInfo.files != nil || dragInfo.prefix {
+		if dragInfo := detectDragFiles(filter.fileSystem(), filter.clipboard(), filter.commandRunner(), buf); dragInfo.files != nil || dragInfo.prefix {
 			filter.dragInputBuffer = bytes.NewBuffer(nil)
 			filter.dragInputBuffer.Write(buf)
 			go func() {
@@ -775,8 +964,11 @@ func (filter *TrzszFilter) sendInput(buf []byte, detectDragFile *atomic.Bool) {
 				defer filter.dragBufferMutex.Unlock()
 				buffer := filter.dragInputBuffer.Bytes()
 				filter.dragInputBuffer = nil
-				if dragInfo := detectDragFiles(buffer); dragInfo.files != nil {
-					go filter.uploadDragFiles(&dragInfo)
+				if dragInfo := detectDragFiles(filter.fileSystem(), filter.clipboard(), filter.commandRunner(), buffer); dragInfo.files != nil {
+					_ = filter.queueUpload(&uploadRequest{
+						files: dragInfo.files, hasDir: dragInfo.hasDir,
+						tmuxPaneID: dragInfo.tmuxPaneID, tmuxBlocks: dragInfo.tmuxBlocks,
+					})
 					return // don't sent the file paths to server
 				}
 				_ = writeAll(filter.serverIn, buffer)
@@ -820,15 +1012,21 @@ func (filter *TrzszFilter) wrapInput() {
 }
 
 func (filter *TrzszFilter) wrapOutput() {
+	defer filter.Close()
 	defer func() { _ = filter.clientOut.Close() }()
 	const bufSize = 32 * 1024
 	buffer := make([]byte, bufSize)
 	detector := newTrzszDetector(false, false)
+	var triggerBuffer trzszTriggerBuffer
 	for {
 		n, err := filter.serverOut.Read(buffer)
-		if n > 0 {
-			buf := buffer[0:n]
-			if transfer := filter.transfer.Load(); transfer != nil {
+		buf := buffer[:n]
+		transfer := filter.transfer.Load()
+		if runtime.GOARCH == "wasm" && transfer == nil && n > 0 {
+			buf = triggerBuffer.push(buf)
+		}
+		if len(buf) > 0 {
+			if transfer != nil {
 				transfer.addReceivedData(buf, false)
 				buffer = make([]byte, bufSize)
 				continue
@@ -913,6 +1111,7 @@ func (filter *TrzszFilter) wrapOutput() {
 			break
 		}
 	}
+	_ = writeAll(filter.clientOut, triggerBuffer.pending)
 }
 
 func (filter *TrzszFilter) detectOSC52(buf []byte) {
@@ -941,7 +1140,7 @@ func (filter *TrzszFilter) detectOSC52(buf []byte) {
 				return
 			}
 
-			writeToClipboard(buf[:pos])
+			filter.writeToClipboard(buf[:pos])
 			buf = buf[pos+1:]
 			continue
 		}
@@ -962,16 +1161,16 @@ func (filter *TrzszFilter) detectOSC52(buf []byte) {
 		}
 
 		filter.osc52Sequence.Write(buf[:pos])
-		writeToClipboard(filter.osc52Sequence.Bytes())
+		filter.writeToClipboard(filter.osc52Sequence.Bytes())
 		filter.osc52Sequence = nil
 		buf = buf[pos+1:]
 	}
 }
 
-var writeToClipboard = func(buf []byte) {
+func (filter *TrzszFilter) writeToClipboard(buf []byte) {
 	text, err := base64.StdEncoding.DecodeString(string(buf))
 	if err != nil {
 		return
 	}
-	_ = clipboard.WriteAll(string(text))
+	_ = filter.clipboard().Write(string(text))
 }

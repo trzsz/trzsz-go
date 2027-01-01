@@ -26,23 +26,26 @@ package trzsz
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 )
 
+var errStreamNotSupported = simpleTrzszError("operation not supported on in-memory stream")
+
 type fileReader interface {
 	io.ReadCloser
-	getFile() *os.File
+	getFile() File
 	getSize() int64
 }
 
 type fileWriter interface {
 	io.WriteCloser
-	getFile() *os.File
+	getFile() File
 }
 
 type simpleFileReader struct {
-	file *os.File
+	file File
 	size int64
 }
 
@@ -54,7 +57,7 @@ func (f *simpleFileReader) Close() error {
 	return f.file.Close()
 }
 
-func (f *simpleFileReader) getFile() *os.File {
+func (f *simpleFileReader) getFile() File {
 	return f.file
 }
 
@@ -63,7 +66,7 @@ func (f *simpleFileReader) getSize() int64 {
 }
 
 type simpleFileWriter struct {
-	file *os.File
+	file File
 }
 
 func (f *simpleFileWriter) Write(p []byte) (int, error) {
@@ -74,8 +77,115 @@ func (f *simpleFileWriter) Close() error {
 	return f.file.Close()
 }
 
-func (f *simpleFileWriter) getFile() *os.File {
+func (f *simpleFileWriter) getFile() File {
 	return f.file
+}
+
+// streamFileReader reads an uploaded file from a host-provided io.Reader
+// instead of an open file on the filesystem. getFile returns nil so the
+// compression probe treats it as a non-file stream, and the receiver-side
+// prefix-hash resume logic is never involved on the upload path.
+//
+// When the underlying reader is an io.Seeker (for example *bytes.Reader),
+// Seek is available for the v3 prefix-hash exchange against an existing
+// remote file; the returned size after a partial match is the remaining
+// number of bytes to send.
+type streamFileReader struct {
+	reader io.Reader
+	size   int64
+	closer io.Closer
+}
+
+func newStreamFileReader(srcFile *sourceFile) *streamFileReader {
+	f := &streamFileReader{reader: srcFile.stream, size: srcFile.Size}
+	if closer, ok := srcFile.stream.(io.Closer); ok {
+		f.closer = closer
+	}
+	return f
+}
+
+func (f *streamFileReader) Read(p []byte) (int, error) {
+	return f.reader.Read(p)
+}
+
+func (f *streamFileReader) Close() error {
+	if f.closer != nil {
+		return f.closer.Close()
+	}
+	return nil
+}
+
+func (f *streamFileReader) getFile() File {
+	return nil
+}
+
+func (f *streamFileReader) getSize() int64 {
+	return f.size
+}
+
+func (f *streamFileReader) Seek(offset int64, whence int) (int64, error) {
+	seeker, ok := f.reader.(io.Seeker)
+	if !ok {
+		return 0, simpleTrzszError("stream reader is not seekable")
+	}
+	return seeker.Seek(offset, whence)
+}
+
+func (f *streamFileReader) Write([]byte) (int, error) {
+	return 0, errStreamNotSupported
+}
+
+func (f *streamFileReader) Truncate(int64) error {
+	return errStreamNotSupported
+}
+
+func (f *streamFileReader) Stat() (os.FileInfo, error) {
+	return nil, errStreamNotSupported
+}
+
+func (f *streamFileReader) Readdir(int) ([]os.FileInfo, error) {
+	return nil, errStreamNotSupported
+}
+
+func (f *streamFileReader) Name() string {
+	return ""
+}
+
+func (f *streamFileReader) Sync() error {
+	return errStreamNotSupported
+}
+
+// sinkFileWriter writes downloaded bytes to a host-provided DownloadSink
+// writer instead of the local filesystem. getFile returns nil so the v3
+// prefix-hash resume logic short-circuits (the sink owns any existing data).
+type sinkFileWriter struct {
+	writer io.WriteCloser
+}
+
+func (f *sinkFileWriter) Write(p []byte) (int, error) {
+	return f.writer.Write(p)
+}
+
+func (f *sinkFileWriter) Close() error {
+	return f.writer.Close()
+}
+
+func (f *sinkFileWriter) Abort() error {
+	if writer, ok := f.writer.(interface{ Abort() error }); ok {
+		return writer.Abort()
+	}
+	return f.writer.Close()
+}
+
+func (f *sinkFileWriter) ClosePartial() error {
+	if writer, ok := f.writer.(interface{ ClosePartial() error }); ok {
+		return writer.ClosePartial()
+	}
+	return f.writer.Close()
+}
+
+func (f *sinkFileWriter) getFile() File {
+	return nil
 }
 
 func (t *trzszTransfer) archiveSourceFiles(sourceFiles []*sourceFile) []*sourceFile {
@@ -95,10 +205,11 @@ func (t *trzszTransfer) archiveSourceFiles(sourceFiles []*sourceFile) []*sourceF
 
 type archiveFileReader struct {
 	files []*sourceFile
+	fs    FileSystem
 	src   *sourceFile
 	idx   int
 	buf   []byte
-	file  *os.File
+	file  File
 	left  int64
 	size  int64
 }
@@ -119,7 +230,7 @@ func (f *archiveFileReader) Read(p []byte) (int, error) {
 				f.file = nil
 			} else {
 				var err error
-				f.file, err = os.Open(f.src.AbsPath)
+				f.file, err = f.fs.Open(f.src.AbsPath)
 				if err != nil {
 					return 0, simpleTrzszError("Open [%s] error: %v", f.src.AbsPath, err)
 				}
@@ -161,7 +272,7 @@ func (f *archiveFileReader) Close() error {
 	return nil
 }
 
-func (f *archiveFileReader) getFile() *os.File {
+func (f *archiveFileReader) getFile() File {
 	return nil
 }
 
@@ -182,7 +293,7 @@ func (t *trzszTransfer) newArchiveReader(srcFile *sourceFile) (fileReader, error
 			size += file.Size
 		}
 	}
-	return &archiveFileReader{files: srcFile.SubFiles, size: size}, nil
+	return &archiveFileReader{files: srcFile.SubFiles, fs: t.fileSystem(), size: size}, nil
 }
 
 type archiveFileWriter struct {
@@ -191,6 +302,12 @@ type archiveFileWriter struct {
 	file     fileWriter
 	left     int64
 	name     string
+	staged   []archiveMember
+}
+
+type archiveMember struct {
+	file fileWriter
+	name string
 }
 
 func (f *archiveFileWriter) Write(p []byte) (int, error) {
@@ -223,8 +340,12 @@ func (f *archiveFileWriter) Write(p []byte) (int, error) {
 	}
 
 	if f.file != nil {
-		if err := f.Close(); err != nil {
-			return 0, err
+		if f.transfer.downloadSink != nil {
+			f.staged = append(f.staged, f.takeMember())
+		} else {
+			if err := f.takeMember().finish(false); err != nil {
+				return 0, err
+			}
 		}
 	}
 
@@ -239,24 +360,52 @@ func (f *archiveFileWriter) Write(p []byte) (int, error) {
 	return idx + 1, nil
 }
 
-func (f *archiveFileWriter) Close() error {
-	file := f.file
-	name := f.name
+func (f *archiveFileWriter) takeMember() archiveMember {
+	member := archiveMember{f.file, f.name}
 	f.file = nil
 	f.left = 0
 	f.name = ""
+	return member
+}
 
-	if file == nil {
+func (m archiveMember) finish(abort bool) error {
+	if m.file == nil {
 		return nil
 	}
 
-	if err := file.Close(); err != nil {
-		return simpleTrzszError("Close file [%s] error: %v", name, err)
+	if abort {
+		if writer, ok := m.file.(interface{ Abort() error }); ok {
+			return writer.Abort()
+		}
+	}
+	if err := m.file.Close(); err != nil {
+		return simpleTrzszError("Close file [%s] error: %v", m.name, err)
 	}
 	return nil
 }
 
-func (f *archiveFileWriter) getFile() *os.File {
+func (f *archiveFileWriter) finish(abort bool) error {
+	staged := f.staged
+	f.staged = nil
+	var err error
+	for _, member := range staged {
+		if memberErr := member.finish(abort || err != nil); memberErr != nil {
+			err = errors.Join(err, memberErr)
+		}
+	}
+	return errors.Join(err, f.takeMember().finish(abort || err != nil))
+}
+
+func (f *archiveFileWriter) Close() error {
+	if f.transfer.downloadSink != nil && (f.left != 0 || len(f.buf) != 0) {
+		return errors.Join(simpleTrzszError("Incomplete archive member"), f.Abort())
+	}
+	return f.finish(false)
+}
+
+func (f *archiveFileWriter) Abort() error { return f.finish(true) }
+
+func (f *archiveFileWriter) getFile() File {
 	return nil
 }
 

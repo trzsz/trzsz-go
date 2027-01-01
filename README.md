@@ -13,6 +13,8 @@ _Please check [https://trzsz.github.io/py](https://trzsz.github.io/py) for more 
 
 ### Installation
 
+For browser and Node.js integrations, see the [WebAssembly host API](wasm/README.md).
+
 - Install with apt on Ubuntu
 
   <details><summary><code>sudo apt install trzsz</code></summary>

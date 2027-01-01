@@ -27,87 +27,90 @@ package trzsz
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDetectOSC52(t *testing.T) {
-	oriWriteToClipboard := writeToClipboard
-	defer func() {
-		writeToClipboard = oriWriteToClipboard
-	}()
-
-	writer := newTestWriter(t)
-	writeToClipboard = func(buf []byte) {
-		_, _ = writer.Write(buf)
-	}
-
-	filter := &TrzszFilter{}
+	// The injected clipboard records the base64-decoded text written by the
+	// OSC52 detector, replacing the former package-level writeToClipboard seam.
+	clip := &fakeClipboard{}
+	filter := &TrzszFilter{options: TrzszOptions{Clipboard: clip}}
 
 	filter.detectOSC52([]byte("ABC"))
-	writer.assertBufferCount(0)
+	assert.Empty(t, clip.snapshotWrites())
 
 	filter.detectOSC52([]byte("\x1b]52;"))
-	writer.assertBufferCount(0)
+	assert.Empty(t, clip.snapshotWrites())
 
 	filter.detectOSC52([]byte("\x1b]52;a;"))
-	writer.assertBufferCount(0)
+	assert.Empty(t, clip.snapshotWrites())
 
 	filter.detectOSC52([]byte("\x1b]52;a;A\a"))
-	writer.assertBufferCount(0)
+	assert.Empty(t, clip.snapshotWrites())
 
-	filter.detectOSC52([]byte("\x1b]52;a;A\a\x1b]52;c;X\aZ"))
-	writer.assertBufferEqual(0, "X")
+	filter.detectOSC52([]byte("\x1b]52;a;A\a\x1b]52;c;WA==\aZ"))
+	assert.Equal(t, []string{"X"}, clip.snapshotWrites())
 
-	writer.clearBuffer()
-	filter.detectOSC52([]byte("\x1b]52;a;A\a\x1b]52;b;B\a\x1b]52;c;X\aZ"))
-	writer.assertBufferEqual(0, "X")
+	clip = &fakeClipboard{}
+	filter.options.Clipboard = clip
+	filter.detectOSC52([]byte("\x1b]52;a;A\a\x1b]52;b;B\a\x1b]52;c;WA==\aZ"))
+	assert.Equal(t, []string{"X"}, clip.snapshotWrites())
 
-	writer.clearBuffer()
-	filter.detectOSC52([]byte("\x1b]52;c;ABC"))
-	writer.assertBufferCount(0)
-	filter.detectOSC52([]byte("xyz\a"))
-	writer.assertBufferEqual(0, "ABCxyz")
+	clip = &fakeClipboard{}
+	filter.options.Clipboard = clip
+	filter.detectOSC52([]byte("\x1b]52;c;SGVsbG8"))
+	assert.Empty(t, clip.snapshotWrites())
+	filter.detectOSC52([]byte("gd29ybGQh\a"))
+	assert.Equal(t, []string{"Hello world!"}, clip.snapshotWrites())
 
-	writer.clearBuffer()
-	filter.detectOSC52([]byte("\x1b]52;c;ABC"))
-	writer.assertBufferCount(0)
+	clip = &fakeClipboard{}
+	filter.options.Clipboard = clip
+	filter.detectOSC52([]byte("\x1b]52;c;QQ=="))
+	assert.Empty(t, clip.snapshotWrites())
 	filter.detectOSC52([]byte("\x1bxyz\a"))
-	writer.assertBufferEqual(0, "ABC")
+	assert.Equal(t, []string{"A"}, clip.snapshotWrites())
 
-	writer.clearBuffer()
-	filter.detectOSC52([]byte("11\x1b]52;c;ABC\a\x1b]52;p;xyz\x1b00"))
-	writer.assertBufferEqual(0, "ABC")
-	writer.assertBufferEqual(1, "xyz")
+	clip = &fakeClipboard{}
+	filter.options.Clipboard = clip
+	filter.detectOSC52([]byte("11\x1b]52;c;QQ==\a\x1b]52;p;eHl6\x1b00"))
+	assert.Equal(t, []string{"A", "xyz"}, clip.snapshotWrites())
 
-	writer.clearBuffer()
-	filter.detectOSC52([]byte("\x1b]52;c;ABC"))
-	writer.assertBufferCount(0)
-	filter.detectOSC52([]byte("DEFG"))
-	writer.assertBufferCount(0)
-	filter.detectOSC52([]byte("HIJ\a111\x1b]52;p;xyz\x1b00\x1b]52;c;123"))
-	writer.assertBufferCount(2)
-	writer.assertBufferEqual(0, "ABCDEFGHIJ")
-	writer.assertBufferEqual(1, "xyz")
+	clip = &fakeClipboard{}
+	filter.options.Clipboard = clip
+	filter.detectOSC52([]byte("\x1b]52;c;QUJD"))
+	assert.Empty(t, clip.snapshotWrites())
+	filter.detectOSC52([]byte("REVGR0hJ"))
+	assert.Empty(t, clip.snapshotWrites())
+	filter.detectOSC52([]byte("Sg==\a111\x1b]52;p;eHl6\x1b00\x1b]52;c;MTIz"))
+	assert.Equal(t, []string{"ABCDEFGHIJ", "xyz"}, clip.snapshotWrites())
 	filter.detectOSC52([]byte("\a"))
-	writer.assertBufferEqual(2, "123")
+	assert.Equal(t, []string{"ABCDEFGHIJ", "xyz", "123"}, clip.snapshotWrites())
 
-	writer.clearBuffer()
-	filter.detectOSC52([]byte("\x1b]52;c;ABC"))
+	clip = &fakeClipboard{}
+	filter.options.Clipboard = clip
+	filter.detectOSC52([]byte("\x1b]52;c;QQ"))
+	const longChunk = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 	for range 2000 {
-		filter.detectOSC52([]byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
+		filter.detectOSC52([]byte(longChunk))
 	}
 	filter.detectOSC52([]byte("==\x1b"))
-	writer.assertBufferEqual(0, "ABC"+
-		strings.Repeat("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", 2000)+"==")
+	writes := clip.snapshotWrites()
+	require.Len(t, writes, 1)
+	// (2 + 2000*64 + 2) base64 characters decode to 96001 bytes.
+	assert.Len(t, writes[0], 96001)
 
-	writer.clearBuffer()
-	filter.detectOSC52([]byte("\x1b]52;c;ABC"))
+	clip = &fakeClipboard{}
+	filter.options.Clipboard = clip
+	filter.detectOSC52([]byte("\x1b]52;c;QQ"))
 	for range 2000 {
-		filter.detectOSC52([]byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
+		filter.detectOSC52([]byte(longChunk))
 	}
 	filter.detectOSC52([]byte("==$=="))
-	writer.assertBufferCount(0)
-	filter.detectOSC52([]byte("\x1b]52;c;ABC\a"))
-	writer.assertBufferEqual(0, "ABC")
+	assert.Empty(t, clip.snapshotWrites())
+	filter.detectOSC52([]byte("\x1b]52;c;QQ==\a"))
+	assert.Equal(t, []string{"A"}, clip.snapshotWrites())
 }
 
 func TestSetAllowedAutoUploadDirsInvalidSyntax(t *testing.T) {

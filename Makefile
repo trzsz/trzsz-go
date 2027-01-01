@@ -1,5 +1,6 @@
 BIN_DIR := ./bin
 BIN_DST := /usr/bin
+WASM_ASSETS ?= wasm/assets
 
 ifdef GOOS
 	ifeq (${GOOS}, windows)
@@ -29,9 +30,15 @@ else
 	GO_TEST := ${shell basename `which gotest 2>/dev/null` 2>/dev/null || echo go test}
 endif
 
-.PHONY: all clean test install
+.PHONY: all clean test install wasm-assets
 
 all: ${BIN_DIR}/${TRZ} ${BIN_DIR}/${TSZ} ${BIN_DIR}/${TRZSZ}
+
+wasm-assets:
+	mkdir -p "$(WASM_ASSETS)"
+	GOOS=js GOARCH=wasm go build -o "$(WASM_ASSETS)/trzsz-filter.wasm" ./cmd/trzsz-wasm
+	cp "$$(go env GOROOT)/lib/wasm/wasm_exec.js" "$(WASM_ASSETS)/"
+	cp "$$(go env GOROOT)/LICENSE" "$(WASM_ASSETS)/"
 
 ${BIN_DIR}/${TRZ}: $(wildcard ./cmd/trz/*.go ./trzsz/*.go) go.mod go.sum
 	go build -o ${BIN_DIR}/ ./cmd/trz

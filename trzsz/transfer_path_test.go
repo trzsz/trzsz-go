@@ -1020,7 +1020,7 @@ func TestGetNewNameReturnsLstatError(t *testing.T) {
 	}
 
 	target := filepath.Join(notDir, "file.txt")
-	_, err := getNewName(notDir, "file.txt")
+	_, err := getNewName(osFileSystem{}, notDir, "file.txt")
 	if err == nil {
 		t.Fatal("expected an Lstat error")
 	}

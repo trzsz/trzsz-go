@@ -28,6 +28,7 @@ import (
 	"bytes"
 	"crypto/md5"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -99,6 +100,7 @@ type trzszTransfer struct {
 	lastChunkTimeIdx int
 	stdinState       *term.State
 	fileNameMap      map[int]string
+	sinkNames        map[string]bool
 	windowsProtocol  bool
 	flushInTime      bool
 	bufInitWG        sync.WaitGroup
@@ -107,7 +109,12 @@ type trzszTransfer struct {
 	savedSteps       atomic.Int64
 	transferConfig   transferConfig
 	trzszFilter      *TrzszFilter
+	fs               FileSystem
+	downloadSink     DownloadSink
+	uploading        bool
+	uploadRequest    *uploadRequest
 	createdFiles     []string
+	sinkFiles        []string
 	rootPath         string
 	tunnelConnected  bool
 	tunnelConn       atomic.Pointer[net.Conn]
@@ -122,6 +129,7 @@ type trzszTransfer struct {
 	tmuxBeginBuffer  []byte
 	tmuxAckWaitGroup sync.WaitGroup
 	promptPipeWriter atomic.Pointer[io.PipeWriter]
+	confirmPending   atomic.Bool
 }
 
 func newTransfer(writer io.Writer, stdinState *term.State) *trzszTransfer {
@@ -136,6 +144,7 @@ func newTransfer(writer io.Writer, stdinState *term.State) *trzszTransfer {
 			Newline:    "\n",
 			MaxBufSize: 10 * 1024 * 1024,
 		},
+		fs:     osFileSystem{},
 		bgChan: make(chan struct{}, 1),
 	}
 	t.bufInitPhase.Store(true)
@@ -750,17 +759,22 @@ func (t *trzszTransfer) resetTerm(msg string, ignorable bool) {
 	_, _ = os.Stdout.WriteString("\r\n")
 	showCursor(os.Stdout)
 	if t.transferConfig.TmuxOutputJunk {
-		tmuxRefreshClient()
+		runner := defaultCommandRunner
+		if t.trzszFilter != nil {
+			runner = t.trzszFilter.commandRunner()
+		}
+		tmuxRefreshClient(runner)
 	}
 }
 
 func (t *trzszTransfer) deleteCreatedFiles() []string {
 	var deletedFiles []string
+	fs := t.fileSystem()
 	for _, path := range t.createdFiles {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
+		if _, err := fs.Stat(path); os.IsNotExist(err) {
 			continue
 		}
-		if err := os.RemoveAll(path); err == nil {
+		if err := fs.RemoveAll(path); err == nil {
 			deletedFiles = append(deletedFiles, path)
 		}
 	}
@@ -863,7 +877,11 @@ func (t *trzszTransfer) sendFileName(srcFile *sourceFile, progress progressCallb
 		return nil, remoteName, nil
 	}
 
-	file, err := os.Open(srcFile.AbsPath)
+	if srcFile.stream != nil {
+		return newStreamFileReader(srcFile), remoteName, nil
+	}
+
+	file, err := t.fileSystem().Open(srcFile.AbsPath)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1024,13 +1042,14 @@ func (t *trzszTransfer) doCreateFile(path string, localName string, truncate boo
 		return nil, simpleTrzszError("Invalid destination path: %s", path)
 	}
 
-	info, err := os.Lstat(path)
+	fsys := t.fileSystem()
+	info, err := fsys.Lstat(path)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, simpleTrzszError("Lstat path [%s] failed: %v", path, err)
 	}
 	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			if err := os.Remove(path); err != nil {
+			if err := fsys.Remove(path); err != nil {
 				return nil, simpleTrzszError("Remove symlink [%s] failed: %v", path, err)
 			}
 		} else {
@@ -1040,7 +1059,7 @@ func (t *trzszTransfer) doCreateFile(path string, localName string, truncate boo
 			if truncate && perm != nil {
 				fileMode := fs.FileMode(*perm&0777) | 0600
 				if !sameFileMode(info, fileMode) {
-					if err := os.Chmod(path, fileMode); err != nil {
+					if err := fsys.Chmod(path, fileMode); err != nil {
 						return nil, simpleTrzszError("Chmod path [%s] failed: %v", path, err)
 					}
 				}
@@ -1057,7 +1076,7 @@ func (t *trzszTransfer) doCreateFile(path string, localName string, truncate boo
 		fileMode = fs.FileMode(*perm&0777) | 0600
 	}
 
-	file, err := os.OpenFile(path, flag, fileMode)
+	file, err := fsys.OpenFile(path, flag, fileMode)
 	if err != nil {
 		if e, ok := err.(*fs.PathError); ok {
 			if errno, ok := e.Unwrap().(syscall.Errno); ok {
@@ -1081,13 +1100,14 @@ func (t *trzszTransfer) doCreateDirectory(path string, localName string, perm *u
 		return simpleTrzszError("Invalid destination path: %s", path)
 	}
 
-	info, err := os.Lstat(path)
+	fsys := t.fileSystem()
+	info, err := fsys.Lstat(path)
 	if err != nil && !os.IsNotExist(err) {
 		return simpleTrzszError("Lstat path [%s] failed: %v", path, err)
 	}
 	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			if err := os.Remove(path); err != nil {
+			if err := fsys.Remove(path); err != nil {
 				return simpleTrzszError("Remove symlink [%s] failed: %v", path, err)
 			}
 		} else {
@@ -1097,7 +1117,7 @@ func (t *trzszTransfer) doCreateDirectory(path string, localName string, perm *u
 			if perm != nil {
 				fileMode := fs.FileMode(*perm&0777) | 0700
 				if !sameFileMode(info, fileMode) {
-					if err := os.Chmod(path, fileMode); err != nil {
+					if err := fsys.Chmod(path, fileMode); err != nil {
 						return simpleTrzszError("Chmod path [%s] failed: %v", path, err)
 					}
 				}
@@ -1110,7 +1130,7 @@ func (t *trzszTransfer) doCreateDirectory(path string, localName string, perm *u
 	if perm != nil {
 		fileMode = fs.FileMode(*perm&0777) | 0700
 	}
-	if err := os.Mkdir(path, fileMode); err != nil {
+	if err := fsys.Mkdir(path, fileMode); err != nil {
 		return err
 	}
 
@@ -1128,7 +1148,7 @@ func (t *trzszTransfer) createFile(fileName string, truncate bool, perm *uint32)
 		localName = fileName
 	} else {
 		var err error
-		localName, err = getNewName(t.rootPath, fileName)
+		localName, err = getNewName(t.fileSystem(), t.rootPath, fileName)
 		if err != nil {
 			return nil, "", err
 		}
@@ -1151,6 +1171,10 @@ func (t *trzszTransfer) createDirOrFile(srcFile *sourceFile, truncate bool) (fil
 		}
 	}
 
+	if t.downloadSink != nil {
+		return t.createSinkDirOrFile(srcFile)
+	}
+
 	var localName string
 	if t.transferConfig.Overwrite {
 		localName = srcFile.RelPath[0]
@@ -1159,7 +1183,7 @@ func (t *trzszTransfer) createDirOrFile(srcFile *sourceFile, truncate bool) (fil
 			localName = v
 		} else {
 			var err error
-			localName, err = getNewName(t.rootPath, srcFile.RelPath[0])
+			localName, err = getNewName(t.fileSystem(), t.rootPath, srcFile.RelPath[0])
 			if err != nil {
 				return nil, "", err
 			}
@@ -1206,6 +1230,64 @@ func (t *trzszTransfer) createDirOrFile(srcFile *sourceFile, truncate bool) (fil
 	return file, localName, nil
 }
 
+// sinkEntryName reserves a unique root for each top-level file or directory
+// in a non-overwriting batch. Directory and archive members share their
+// root's PathID; older file-only protocols do not transmit a PathID.
+func (t *trzszTransfer) sinkEntryName(src *sourceFile) (string, error) {
+	if t.transferConfig.Overwrite {
+		return strings.Join(src.RelPath, "/"), nil
+	}
+	if t.sinkNames == nil {
+		t.sinkNames = make(map[string]bool)
+	}
+	root, known := t.fileNameMap[src.PathID]
+	inTree := src.IsDir || len(src.RelPath) > 1
+	if !inTree || !known {
+		base := src.RelPath[0]
+		root = base
+		for i := 0; t.sinkNames[root]; i++ {
+			root = fmt.Sprintf("%s.%d", base, i)
+		}
+		t.sinkNames[root] = true
+		if inTree {
+			t.fileNameMap[src.PathID] = root
+		}
+	}
+	if len(src.RelPath) == 1 {
+		return root, nil
+	}
+	name := root + "/" + strings.Join(src.RelPath[1:], "/")
+	if t.sinkNames[name] && !src.IsDir {
+		return "", simpleTrzszError("Duplicate sink file: %s", name)
+	}
+	t.sinkNames[name] = true
+	return name, nil
+}
+
+// createSinkDirOrFile routes a file or the individual members of an archive
+// to the sink under their reserved names.
+func (t *trzszTransfer) createSinkDirOrFile(srcFile *sourceFile) (fileWriter, string, error) {
+	name, err := t.sinkEntryName(srcFile)
+	if err != nil {
+		return nil, "", err
+	}
+
+	if srcFile.Archive {
+		return &archiveFileWriter{transfer: t}, name, nil
+	}
+
+	if srcFile.IsDir {
+		return nil, name, nil
+	}
+
+	writer, err := t.downloadSink.CreateFile(name, srcFile.Size)
+	if err != nil {
+		return nil, "", simpleTrzszError("Create sink file [%s] failed: %v", name, err)
+	}
+	t.sinkFiles = append(t.sinkFiles, name)
+	return &sinkFileWriter{writer: writer}, name, nil
+}
+
 func (t *trzszTransfer) recvFileName(progress progressCallback) (fileWriter, string, error) {
 	fileName, err := t.recvString("NAME", false, t.getNewTimeout())
 	if err != nil {
@@ -1214,7 +1296,21 @@ func (t *trzszTransfer) recvFileName(progress progressCallback) (fileWriter, str
 
 	var file fileWriter
 	var localName string
-	if t.transferConfig.Directory {
+	if t.downloadSink != nil {
+		if t.transferConfig.Directory {
+			var srcFile *sourceFile
+			srcFile, err = unmarshalSourceFile(fileName)
+			if err != nil {
+				return nil, "", err
+			}
+			fileName = srcFile.getFileName()
+			file, localName, err = t.createDirOrFile(srcFile, true)
+		} else {
+			file, localName, err = t.createDirOrFile(&sourceFile{
+				RelPath: []string{fileName},
+			}, true)
+		}
+	} else if t.transferConfig.Directory {
 		var srcFile *sourceFile
 		srcFile, err = unmarshalSourceFile(fileName)
 		if err != nil {
@@ -1230,7 +1326,7 @@ func (t *trzszTransfer) recvFileName(progress progressCallback) (fileWriter, str
 	}
 
 	if err := t.sendString("SUCC", localName); err != nil {
-		return nil, "", err
+		return nil, "", t.finishFile(file, err)
 	}
 	if progress != nil {
 		progress.onName(fileName)
@@ -1254,7 +1350,6 @@ func (t *trzszTransfer) recvFileSize(progress progressCallback) (int64, error) {
 }
 
 func (t *trzszTransfer) recvFileData(file fileWriter, size int64, progress progressCallback) ([]byte, error) {
-	defer func() { _ = file.Close() }()
 	step := int64(0)
 	if progress != nil {
 		progress.onStep(step)
@@ -1285,37 +1380,132 @@ func (t *trzszTransfer) recvFileData(file fileWriter, size int64, progress progr
 	return hasher.Sum(nil), nil
 }
 
-func (t *trzszTransfer) recvFileMD5(digest []byte, progress progressCallback) error {
-	expectDigest, err := t.recvBinary("MD5", false, t.getNewTimeout())
-	if err != nil {
+// finishFile releases the writer exactly once, even when name negotiation or
+// checksum verification fails. Stop-and-keep finalizes the partial output.
+func (t *trzszTransfer) finishFile(file fileWriter, err error) error {
+	if file == nil {
 		return err
 	}
-	if !bytes.Equal(digest, expectDigest) {
-		return simpleTrzszError("Check MD5 failed")
+	finish := file.Close
+	_, archive := file.(*archiveFileWriter)
+	// A sink archive has one checksum for all members. None can be
+	// finalized after an interrupted receive, even for stop-and-keep.
+	if err != nil && (!t.keepPartialFile(err) || (archive && t.downloadSink != nil)) {
+		if writer, ok := file.(interface{ Abort() error }); ok {
+			finish = writer.Abort
+		}
+	} else if err != nil {
+		if writer, ok := file.(interface{ ClosePartial() error }); ok {
+			finish = writer.ClosePartial
+		}
 	}
-	if err := t.sendBinary("SUCC", digest); err != nil {
-		return err
+	if finishErr := finish(); finishErr != nil {
+		return errors.Join(err, fmt.Errorf("finish received file: %w", finishErr))
 	}
-	if progress != nil {
-		progress.onDone()
-	}
-	return nil
+	return err
 }
 
-func (t *trzszTransfer) recvFiles(path string, progress progressCallback) ([]string, error) {
-	root, err := filepath.Abs(path)
+func (t *trzszTransfer) keepPartialFile(err error) bool {
+	var remote *trzszError
+	return (t.stopped.Load() && !t.stopAndDelete.Load()) ||
+		(errors.As(err, &remote) && remote.message == errStopped.message)
+}
+
+// recvVerifiedFile owns the writer. The caller acknowledges the checksum
+// only after all bytes have been verified and Close has succeeded.
+func (t *trzszTransfer) recvVerifiedFile(file fileWriter, progress progressCallback) (digest []byte, err error) {
+	defer func() { err = t.finishFile(file, err) }()
+	size, err := t.recvFileSize(progress)
 	if err != nil {
-		return nil, simpleTrzszError("Invalid destination directory [%s]: %v", path, err)
+		return nil, err
 	}
-	t.rootPath = root
+	if t.transferConfig.Protocol >= kProtocolVersion2 {
+		digest, err = t.recvFileDataV2(file, size, progress)
+	} else {
+		digest, err = t.recvFileData(file, size, progress)
+	}
+	if err != nil {
+		return nil, err
+	}
+	expected, err := t.recvBinary("MD5", false, t.getNewTimeout())
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(digest, expected) {
+		return nil, simpleTrzszError("Check MD5 failed")
+	}
+	return digest, nil
+}
+
+func (t *trzszTransfer) removeSinkFiles(names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	sink, ok := t.downloadSink.(DownloadSinkDeleter)
+	if !ok {
+		return simpleTrzszError("download sink does not support deletion; files retained")
+	}
+	var failures []error
+	seen := make(map[string]bool)
+	for _, name := range names {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if err := sink.RemoveFile(name); err != nil {
+			failures = append(failures, fmt.Errorf("remove sink file %q: %w", name, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// finishSinkDownload also handles archive members created while decoding the
+// current file. Earlier verified outputs survive ordinary transfer errors.
+func (t *trzszTransfer) finishSinkDownload(err error, fileStart int) error {
+	names := t.sinkFiles
+	t.sinkFiles = nil
+	var remote *trzszError
+	errors.As(err, &remote)
+	if t.stopAndDelete.Load() || remote.isStopAndDelete() {
+		if cleanupErr := t.removeSinkFiles(names); cleanupErr != nil {
+			return simpleTrzszError("Transfer stopped: %v", cleanupErr)
+		}
+		if err == nil {
+			return errStoppedAndDeleted
+		}
+		return err
+	}
+	if err == nil || t.keepPartialFile(err) {
+		return err
+	}
+	if _, ok := t.downloadSink.(DownloadSinkDeleter); ok {
+		if cleanupErr := t.removeSinkFiles(names[fileStart:]); cleanupErr != nil {
+			return errors.Join(err, cleanupErr)
+		}
+	}
+	return err
+}
+
+func (t *trzszTransfer) recvFiles(path string, progress progressCallback) (localNames []string, err error) {
+	fileStart := 0
+	if t.downloadSink != nil {
+		t.rootPath = ""
+		defer func() { err = t.finishSinkDownload(err, fileStart) }()
+	} else {
+		root, err := filepath.Abs(path)
+		if err != nil {
+			return nil, simpleTrzszError("Invalid destination directory [%s]: %v", path, err)
+		}
+		t.rootPath = root
+	}
 
 	num, err := t.recvFileNum(progress)
 	if err != nil {
 		return nil, err
 	}
 
-	var localNames []string
 	for range num {
+		fileStart = len(t.sinkFiles)
 		var err error
 		var file fileWriter
 		var localName string
@@ -1336,25 +1526,16 @@ func (t *trzszTransfer) recvFiles(path string, progress progressCallback) ([]str
 			continue
 		}
 
-		defer func() { _ = file.Close() }()
-
-		size, err := t.recvFileSize(progress)
+		digest, err := t.recvVerifiedFile(file, progress)
 		if err != nil {
 			return nil, err
 		}
-
-		var digest []byte
-		if t.transferConfig.Protocol >= kProtocolVersion2 {
-			digest, err = t.recvFileDataV2(file, size, progress)
-		} else {
-			digest, err = t.recvFileData(file, size, progress)
-		}
-		if err != nil {
+		fileStart = len(t.sinkFiles)
+		if err := t.sendBinary("SUCC", digest); err != nil {
 			return nil, err
 		}
-
-		if err := t.recvFileMD5(digest, progress); err != nil {
-			return nil, err
+		if progress != nil {
+			progress.onDone()
 		}
 	}
 

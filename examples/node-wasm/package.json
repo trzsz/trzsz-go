@@ -1,0 +1,14 @@
+{
+  "name": "trzsz-node-wasm-example",
+  "private": true,
+  "dependencies": {
+    "trzsz-wasm": "file:../../wasm"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node roundtrip.mjs",
+    "test": "node --test roundtrip.test.mjs"
+  }
+}
