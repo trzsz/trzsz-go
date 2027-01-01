@@ -813,7 +813,11 @@ type trzszTriggerBuffer struct {
 	pending []byte
 }
 
-func (b *trzszTriggerBuffer) push(data []byte) []byte {
+// push includes any leading colons already delivered to the terminal so the
+// detector can recognize a split marker. The caller strips those bytes after
+// detection, since rewriting the marker leaves its colons intact.
+func (b *trzszTriggerBuffer) push(data []byte) (output []byte, alreadyWritten int) {
+	alreadyWritten = b.written()
 	if len(b.pending) > 0 {
 		data = append(b.pending, data...)
 		b.pending = nil
@@ -825,15 +829,19 @@ func (b *trzszTriggerBuffer) push(data []byte) []byte {
 	marker := []byte(trzszTriggerMarker)
 	if index := bytes.LastIndex(line, marker); index >= 0 && len(line)-index <= maxTriggerSize {
 		b.pending = bytes.Clone(line[index:])
-		return data[:lineStart+index]
+		return data[:lineStart+index+b.written()], alreadyWritten
 	}
 	for size := min(len(line), len(marker)-1); size > 0; size-- {
 		if bytes.HasSuffix(line, marker[:size]) {
 			b.pending = bytes.Clone(line[len(line)-size:])
-			return data[:len(data)-size]
+			return data[:len(data)-size+b.written()], alreadyWritten
 		}
 	}
-	return data
+	return data, alreadyWritten
+}
+
+func (b *trzszTriggerBuffer) written() int {
+	return min(len(b.pending), 2)
 }
 
 var trzszRegexp = regexp.MustCompile(`::TRZSZ:TRANSFER:([SRDF]):(\d+\.\d+\.\d+)(:\d+)?(:\d+)?`)

@@ -237,6 +237,6 @@ Use the JS adapter and WASM from the same source revision.
 
 ## Pack from source
 
-Run `npm ci` in `wasm/` to install development dependencies. Run `npm run typecheck` for strict type checking without emitting files, or `npm test` to test the TypeScript source directly (Node.js 22.6+).
+Run `pnpm install --frozen-lockfile` in `wasm/` to install development dependencies. Run `pnpm run typecheck` for strict type checking without emitting files, or `pnpm test` to test the TypeScript source directly (Node.js 22.6+).
 
 Run `npm pack` with Go and Make installed. The prepack step builds the WASM assets and emits JavaScript and type declarations from `src/` into `dist/`. The archive includes these files and the matching WASM assets. The [Node.js round-trip example](https://github.com/trzsz/trzsz-go/tree/main/examples/node-wasm) exercises the installed package with native peers.

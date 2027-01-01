@@ -397,7 +397,7 @@ func (f *archiveFileWriter) finish(abort bool) error {
 }
 
 func (f *archiveFileWriter) Close() error {
-	if f.transfer.downloadSink != nil && (f.left != 0 || len(f.buf) != 0) {
+	if f.transfer != nil && f.transfer.downloadSink != nil && (f.left != 0 || len(f.buf) != 0) {
 		return errors.Join(simpleTrzszError("Incomplete archive member"), f.Abort())
 	}
 	return f.finish(false)

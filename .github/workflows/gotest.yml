@@ -72,6 +72,11 @@ jobs:
           go test -c -o "$RUNNER_TEMP/transfer.test.wasm" ./trzsz
           "${runner[@]}" "$RUNNER_TEMP/transfer.test.wasm" -test.v -test.timeout=90s \
             -test.run='^Test(DownloadSink.*|WasmTriggerAcrossReads|FilterUploadReadersEndToEnd|FilterDownloadFilesToSink|ConcurrentUploadReadersReserveOneSlot|SlowUploadHandshake|DelayedConfirmPausesTransfer)$'
+      - name: Set up pnpm
+        if: matrix.goos == 'js'
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12.29.0"
       - name: Verify WASM file round trips in Node.js
         if: matrix.goos == 'js'
         timeout-minutes: 10
@@ -81,9 +86,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/peers"
           go build -o "$RUNNER_TEMP/peers/" ./cmd/trz ./cmd/tsz
           export PATH="$RUNNER_TEMP/peers:$PATH"
-          npm --prefix wasm ci
-          npm --prefix wasm run typecheck
-          npm --prefix wasm test
+          pnpm --dir wasm install --frozen-lockfile
+          pnpm --dir wasm run typecheck
+          pnpm --dir wasm test
           archive=$(cd wasm && npm pack --silent --pack-destination "$RUNNER_TEMP")
           cd "$demo"
           npm install --no-save --package-lock=false "$RUNNER_TEMP/$archive"

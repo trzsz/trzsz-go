@@ -1022,10 +1022,11 @@ func (filter *TrzszFilter) wrapOutput() {
 		n, err := filter.serverOut.Read(buffer)
 		buf := buffer[:n]
 		transfer := filter.transfer.Load()
+		alreadyWritten := 0
 		if runtime.GOARCH == "wasm" && transfer == nil && n > 0 {
-			buf = triggerBuffer.push(buf)
+			buf, alreadyWritten = triggerBuffer.push(buf)
 		}
-		if len(buf) > 0 {
+		if len(buf) > alreadyWritten {
 			if transfer != nil {
 				transfer.addReceivedData(buf, false)
 				buffer = make([]byte, bufSize)
@@ -1055,6 +1056,7 @@ func (filter *TrzszFilter) wrapOutput() {
 
 			var trigger *trzszTrigger
 			buf, trigger = detector.detectTrzsz(buf, true)
+			buf = buf[alreadyWritten:]
 			if trigger != nil {
 				_ = writeAll(filter.clientOut, buf)
 				filter.trigger = trigger
@@ -1111,7 +1113,7 @@ func (filter *TrzszFilter) wrapOutput() {
 			break
 		}
 	}
-	_ = writeAll(filter.clientOut, triggerBuffer.pending)
+	_ = writeAll(filter.clientOut, triggerBuffer.pending[triggerBuffer.written():])
 }
 
 func (filter *TrzszFilter) detectOSC52(buf []byte) {

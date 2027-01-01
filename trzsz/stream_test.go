@@ -449,14 +449,12 @@ func TestDownloadSinkEndToEndProtocols(t *testing.T) {
 
 func TestFilterDownloadFilesToSink(t *testing.T) {
 	pair := newStreamPair(t, kProtocolVersion)
-	// The in-memory pair has no tunnel connection; keep the ACT exchange
-	// in plain newline framing.
 	pair.sender.tunnelConnected = false
 	pair.receiver.tunnelConnected = false
 	sink := newRecordingSink()
 	pair.receiver.downloadSink = sink
 
-	filter := &TrzszFilter{trigger: &trzszTrigger{}}
+	filter := &TrzszFilter{trigger: &trzszTrigger{winServer: isWindowsEnvironment()}}
 
 	recvErr := make(chan error, 1)
 	go func() {
@@ -464,14 +462,14 @@ func TestFilterDownloadFilesToSink(t *testing.T) {
 	}()
 
 	// The server side first consumes the client's ACT, then sends CFG.
-	_, err := pair.sender.recvAction()
+	action, err := pair.sender.recvAction()
 	require.NoError(t, err)
 	require.NoError(t, pair.sender.sendConfig(&baseArgs{
 		Quiet:     true,
 		Directory: true,
 		Bufsize:   bufferSize{10 * 1024 * 1024},
 		Timeout:   5,
-	}, &transferAction{Protocol: kProtocolVersion}, getEscapeChars(false),
+	}, action, getEscapeChars(false),
 		tmuxNormalMode, 0, nil))
 
 	content := []byte("filter sink bytes")
@@ -762,21 +760,30 @@ func TestDownloadSinkArchiveVerifiesBeforePublishingMembers(t *testing.T) {
 
 func TestWasmTriggerAcrossReads(t *testing.T) {
 	output := "prefix\x1b[s" + trzszTriggerMarker + "S:1.2.2:1234567890000:1234\r\n"
+	detect := func(buffer *trzszTriggerBuffer, detector *trzszDetector, chunk string) (string, *trzszTrigger) {
+		buf, alreadyWritten := buffer.push([]byte(chunk))
+		buf, trigger := detector.detectTrzsz(buf, true)
+		return string(buf[alreadyWritten:]), trigger
+	}
 	for split := 1; split < len(output); split++ {
 		var buffer trzszTriggerBuffer
 		detector := newTrzszDetector(false, false)
-		first, trigger := detector.detectTrzsz(buffer.push([]byte(output[:split])), true)
+		first, trigger := detect(&buffer, detector, output[:split])
 		require.Nil(t, trigger, "split at %d", split)
-		second, trigger := detector.detectTrzsz(buffer.push([]byte(output[split:])), true)
+		second, trigger := detect(&buffer, detector, output[split:])
 		require.NotNil(t, trigger, "split at %d", split)
 		assert.Equal(t, "1234567890000", trigger.uniqueID)
 		assert.Equal(t, 1234, trigger.tunnelPort)
-		assert.Equal(t, "prefix\x1b[s::TRZSZGO:TRANSFER:S:1.2.2:1234567890000:1234\r\n", string(first)+string(second))
+		assert.Equal(t, "prefix\x1b[s::TRZSZGO:TRANSFER:S:1.2.2:1234567890000:1234\r\n", first+second)
 		assert.Empty(t, buffer.pending)
 	}
 	var buffer trzszTriggerBuffer
-	assert.Equal(t, "ordinary text", string(buffer.push([]byte("ordinary text:"))))
-	assert.Equal(t, ": rest", string(buffer.push([]byte(" rest"))))
+	detector := newTrzszDetector(false, false)
+	for _, chunk := range []string{"Password:", ":", " try again: ", "status::", "\r\n"} {
+		out, trigger := detect(&buffer, detector, chunk)
+		assert.Nil(t, trigger)
+		assert.Equal(t, chunk, out)
+	}
 }
 
 type stagedRemovableDownload struct {
