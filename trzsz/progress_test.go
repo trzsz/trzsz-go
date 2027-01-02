@@ -418,4 +418,18 @@ func TestProgressEllipsisString(t *testing.T) {
 	assertEllipsisEqual("😀a中", 6, "😀a...", 6)
 	assertEllipsisEqual("😀a中", 7, "😀a...", 6)
 	assertEllipsisEqual("😀a中", 8, "😀a中...", 8)
+	assertEllipsisEqual("👩‍💻.txt", 5, "👩‍💻...", 5)
+	assertEllipsisEqual("👍🏽a.txt", 6, "👍🏽a...", 6)
+	assertEllipsisEqual("中👩‍💻.txt", 6, "中...", 5)
+}
+
+func TestProgressJoinedEmojiAtCutoff(t *testing.T) {
+	progress := newTextProgressBar(newTestWriter(t), 120, 0, "", "")
+	prefix := strings.Repeat("a", 45)
+	progress.fileName = prefix + "👩‍💻" + strings.Repeat("b", 50)
+	text := progress.getProgressText("50%", "1.00 MB", "1.00 MB/s", "00:01 ETA")
+	name, rest, ok := strings.Cut(text, " ")
+	require.True(t, ok)
+	assert.Equal(t, prefix+"👩‍💻...", name)
+	assert.Equal(t, 120, ansi.StringWidth(name)+1+getProgressLength(rest))
 }

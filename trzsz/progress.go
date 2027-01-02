@@ -38,21 +38,9 @@ import (
 )
 
 func getEllipsisString(str string, max int) (string, int) {
-	var b strings.Builder
-	b.Grow(max)
-	max -= 3
-	length := 0
-	for _, r := range str {
-		rlen := runewidth.RuneWidth(r)
-		if length+rlen > max {
-			b.WriteString("...")
-			return b.String(), length + 3
-		}
-		length += rlen
-		b.WriteRune(r)
-	}
-	b.WriteString("...")
-	return b.String(), length + 3
+	const ellipsis = "..."
+	short := runewidth.Truncate(str, max-len(ellipsis), "") + ellipsis
+	return short, runewidth.StringWidth(short)
 }
 
 func convertSizeToString(size float64) string {
