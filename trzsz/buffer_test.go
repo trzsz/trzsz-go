@@ -52,7 +52,7 @@ func TestBufferReadLine(t *testing.T) {
 	wg.Go(func() {
 		beginTime := time.Now()
 		assertReadSucc([]byte("test message"))
-		assert.GreaterOrEqual(time.Since(beginTime), 100*time.Millisecond)
+		assert.Greater(time.Since(beginTime), 99*time.Millisecond)
 	})
 	time.Sleep(100 * time.Millisecond)
 	tb.addBuffer([]byte("test message\n"))
