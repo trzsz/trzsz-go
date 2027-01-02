@@ -26,9 +26,11 @@ package trzsz
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -146,11 +148,11 @@ func TestCreateKeepsDanglingLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if name != "top.0" {
+	if name != "top.1" {
 		if file != nil {
 			_ = file.Close()
 		}
-		t.Fatalf("local name = %q, want %q", name, "top.0")
+		t.Fatalf("local name = %q, want %q", name, "top.1")
 	}
 	if file == nil {
 		t.Fatal("expected a file writer")
@@ -652,6 +654,208 @@ func TestCreateKeepsParentPerm(t *testing.T) {
 	}
 }
 
+func TestDuplicateFileNameNearLimit(t *testing.T) {
+	for _, size := range []int{251, 252, 253} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			root := t.TempDir()
+			stem := strings.Repeat("a", size-len(".csv"))
+			name := stem + ".csv"
+
+			if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			for i := 1; i <= 2; i++ {
+				want := fmt.Sprintf("%s.%d.csv", stem, i)
+				got, err := getNewName(root, name, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != want {
+					t.Fatalf("got %q, want %q", got, want)
+				}
+				if len(got) > 255 {
+					t.Fatalf("generated name is too long: %d bytes", len(got))
+				}
+				if err := os.WriteFile(filepath.Join(root, got), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+
+	for _, size := range []int{254, 255} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			root := t.TempDir()
+			stem := strings.Repeat("a", size-len(".csv"))
+			name := stem + ".csv"
+
+			if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := getNewName(root, name, false); err == nil {
+				t.Fatalf("expected an error for duplicate of %d-byte name", size)
+			}
+		})
+	}
+}
+
+func TestCreateDuplicateFileName(t *testing.T) {
+	tests := []struct {
+		name string
+		want string
+	}{
+		// Normal extensions.
+		{"report.csv", "report.1.csv"},
+		{"image.png", "image.1.png"},
+		{"成绩.final.CSV", "成绩.final.1.CSV"},
+		{"my.project.notes.md", "my.project.notes.1.md"},
+
+		// Hidden files and dot edge cases.
+		{".bashrc", ".bashrc.1"},
+		{".env", ".env.1"},
+		{".env.local", ".env.1.local"},
+		{".gz", ".gz.1"},
+		{".bashrc.gz", ".bashrc.1.gz"},
+		{".bashrc.tar.gz", ".bashrc.1.tar.gz"},
+
+		// Compression extensions.
+		{"A.gz", "A.1.gz"},
+		{"archive.tar.gz", "archive.1.tar.gz"},
+		{"report.csv.gz", "report.1.csv.gz"},
+		{"archive.tar.Z", "archive.1.tar.Z"},
+		{"archive.tar.GZ", "archive.1.tar.GZ"},
+		{"archive.tar.bz", "archive.1.tar.bz"},
+		{"archive.tar.bz2", "archive.1.tar.bz2"},
+		{"archive.tar.bz3", "archive.1.tar.bz3"},
+		{"archive.tar.xz", "archive.1.tar.xz"},
+		{"archive.tar.lz", "archive.1.tar.lz"},
+		{"archive.tar.lzma", "archive.1.tar.lzma"},
+		{"archive.tar.lzo", "archive.1.tar.lzo"},
+		{"archive.tar.lz4", "archive.1.tar.lz4"},
+		{"archive.tar.lz5", "archive.1.tar.lz5"},
+		{"archive.tar.lrz", "archive.1.tar.lrz"},
+		{"archive.tar.br", "archive.1.tar.br"},
+		{"archive.tar.zst", "archive.1.tar.zst"},
+		{"archive.tar.zstd", "archive.1.tar.zstd"},
+
+		// Only one compression extension layer is recognized.
+		{"archive.tar.gz.zst", "archive.tar.1.gz.zst"},
+
+		// Non-compression extensions are not combined.
+		{"archive.tar.zip", "archive.tar.1.zip"},
+		{"archive.tar.gz.zip", "archive.tar.gz.1.zip"},
+
+		// No extension and trailing dot.
+		{"Makefile", "Makefile.1"},
+
+		// Multi-segment hidden names with compression suffix.
+		{".a.b.gz", ".a.1.b.gz"},
+		{"..gz", "..1.gz"},
+	}
+
+	if runtime.GOOS != "windows" {
+		tests = append(tests, []struct {
+			name string
+			want string
+		}{
+			// Trailing dot is not treated as an extension.
+			{"A.", "A..1"},
+			{"report.", "report..1"},
+			{"archive.tar.gz.", "archive.tar.gz..1"},
+		}...)
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			transfer := newPathTestTransfer(root)
+			transfer.transferConfig.Overwrite = false
+
+			for i, want := range []string{tc.name, tc.want} {
+				f, name, err := transfer.createFile(tc.name, true, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if name != want {
+					t.Fatalf("local name = %q, want %q (iteration %d)", name, want, i)
+				}
+				if _, err := os.Stat(filepath.Join(root, want)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestCreateDuplicateFileNameIncrements(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "archive.tar.gz"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	transfer := newPathTestTransfer(root)
+	transfer.transferConfig.Overwrite = false
+
+	for i, want := range []string{
+		"archive.1.tar.gz",
+		"archive.2.tar.gz",
+		"archive.3.tar.gz",
+	} {
+		f, name, err := transfer.createFile("archive.tar.gz", true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if name != want {
+			t.Fatalf("local name = %q, want %q (iteration %d)", name, want, i)
+		}
+	}
+}
+
+func TestCreateDuplicateDirectoryName(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "logs.2026"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	transfer := newPathTestTransfer(root)
+	transfer.transferConfig.Overwrite = false
+
+	for i, src := range []*sourceFile{
+		{PathID: 1, RelPath: []string{"logs.2026"}, IsDir: true},
+		{PathID: 2, RelPath: []string{"logs.2026", "report.csv"}},
+	} {
+		f, local, err := transfer.createDirOrFile(src, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f != nil {
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		want := []string{"logs.2026.1", "logs.2026.2"}[i]
+		if local != want {
+			t.Fatalf("local name = %q, want %q", local, want)
+		}
+		info, err := os.Stat(filepath.Join(root, local))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("%q is not a directory", local)
+		}
+	}
+}
+
 func TestCreateReusesLocalName(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, "top"), 0755); err != nil {
@@ -670,8 +874,8 @@ func TestCreateReusesLocalName(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if name != "top.0" {
-			t.Fatalf("file %d local name = %q, want top.0", i, name)
+		if name != "top.1" {
+			t.Fatalf("file %d local name = %q, want top.1", i, name)
 		}
 		if file == nil {
 			t.Fatalf("file %d: expected a file writer", i)
@@ -1020,7 +1224,7 @@ func TestGetNewNameReturnsLstatError(t *testing.T) {
 	}
 
 	target := filepath.Join(notDir, "file.txt")
-	_, err := getNewName(notDir, "file.txt")
+	_, err := getNewName(notDir, "file.txt", false)
 	if err == nil {
 		t.Fatal("expected an Lstat error")
 	}

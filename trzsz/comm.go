@@ -435,7 +435,25 @@ func checkDuplicateNames(sourceFiles []*sourceFile) error {
 	return nil
 }
 
-func getNewName(path, name string) (string, error) {
+var compressionExts = map[string]struct{}{
+	".gz":   {},
+	".z":    {},
+	".bz":   {},
+	".bz2":  {},
+	".bz3":  {},
+	".xz":   {},
+	".lz":   {},
+	".lzma": {},
+	".lzo":  {},
+	".lz4":  {},
+	".lz5":  {},
+	".lrz":  {},
+	".br":   {},
+	".zst":  {},
+	".zstd": {},
+}
+
+func getNewName(path, name string, isDir bool) (string, error) {
 	const maxNameLen = 255
 	if len(name) > maxNameLen {
 		return "", simpleTrzszError("File name too long: %s", name)
@@ -448,8 +466,28 @@ func getNewName(path, name string) (string, error) {
 		return "", simpleTrzszError("Lstat path [%s] failed: %v", filePath, err)
 	}
 
+	stem, ext := name, ""
+	if !isDir {
+		// A leading dot or a trailing dot does not start an extension.
+		if suffix := filepath.Ext(name); len(suffix) > 1 && suffix != name {
+			stem = strings.TrimSuffix(name, suffix)
+			ext = suffix
+			// Keep one preceding extension together with a compression extension.
+			if _, ok := compressionExts[strings.ToLower(suffix)]; ok {
+				if prevExt := filepath.Ext(stem); len(prevExt) > 1 && prevExt != stem {
+					stem = strings.TrimSuffix(stem, prevExt)
+					ext = prevExt + suffix
+				}
+			}
+		}
+	}
+
 	for i := range 1000 {
-		newName := fmt.Sprintf("%s.%d", name, i)
+		newName := fmt.Sprintf("%s.%d%s", stem, i+1, ext)
+		if len(newName) > maxNameLen {
+			return "", simpleTrzszError("File name too long: %s", name)
+		}
+
 		newPath := filepath.Join(path, newName)
 		if _, err := os.Lstat(newPath); os.IsNotExist(err) {
 			return newName, nil
